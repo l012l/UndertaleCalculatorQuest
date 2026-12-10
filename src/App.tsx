@@ -1,0 +1,405 @@
+import React, { useEffect, useState, useCallback } from 'react';
+import type { Session } from '@supabase/supabase-js';
+import { supabase } from './services/supabaseClient';
+import { signOutUser, updatePassword } from './services/authService';
+import {
+  fetchUserProfile,
+  loadLocalSettings,
+  mergeSettings,
+  recordBattleOnServer,
+  saveLocalSettings,
+} from './services/profileService';
+import { soundEngine } from './audio/soundEngine';
+import { IntroSequence } from './components/IntroSequence';
+import { AuthScreen } from './components/AuthScreen';
+import { TopBar } from './components/TopBar';
+import { CalculatorController } from './components/CalculatorDevice';
+import { BattleStage } from './components/BattleStage';
+import { ProfileModal } from './components/ProfileModal';
+import { SettingsModal } from './components/SettingsModal';
+import { CreditsBadge } from './components/CreditsBadge';
+import type {
+  AppPhase,
+  BattleConfig,
+  BattleResult,
+  GameSettings,
+  UserProfile,
+} from './types/game';
+
+const TACTICAL_TIPS = [
+  'Resultados mayores desbloquean patrones más complejos hasta Nivel 8.',
+  'Cada operador (+, -, ×, ÷) altera el estilo de ataque de LA MANO DEL RESULTADO.',
+  'Mantener una racha de victorias incrementa ligeramente la tensión y la recompensa.',
+  'Las operaciones como 125 × 24 o 900 ÷ 3 ponen a prueba distintos reflejos.',
+];
+
+export const App: React.FC = () => {
+  const [phase, setPhase] = useState<AppPhase>('intro');
+  const [introReturnPhase, setIntroReturnPhase] = useState<'auth' | 'calculator' | null>(null);
+
+  const [session, setSession] = useState<Session | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [settings, setSettings] = useState<GameSettings>(() => loadLocalSettings());
+
+  // Password recovery modal if arriving from email link
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [recoveryStatus, setRecoveryStatus] = useState<string | null>(null);
+
+  // Active battle state
+  const [battleConfig, setBattleConfig] = useState<BattleConfig | null>(null);
+  const [rawExpr, setRawExpr] = useState<string>('');
+  const [outcome, setOutcome] = useState<BattleResult | null>(null);
+
+  // Modals
+  const [profileModalTab, setProfileModalTab] = useState<'profile' | 'stats' | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [tipIndex, setTipIndex] = useState(0);
+
+  // Apply settings to audio & CSS variables
+  useEffect(() => {
+    soundEngine.applySettings(settings.audio);
+    saveLocalSettings(settings);
+    document.documentElement.style.setProperty('--fx-intensity', String(settings.visual.effectIntensity));
+    document.documentElement.style.setProperty('--ui-scale', String(settings.visual.uiScale));
+  }, [settings]);
+
+  // Hydrate Supabase session & profile
+  const loadProfileForSession = useCallback(async (activeSession: Session | null) => {
+    if (!activeSession?.user) {
+      setProfile(null);
+      return;
+    }
+    const fetched = await fetchUserProfile(activeSession.user.id);
+    if (fetched) {
+      setProfile(fetched);
+      if (fetched.settings && Object.keys(fetched.settings).length > 0) {
+        setSettings(mergeSettings(fetched.settings));
+      }
+    } else {
+      // Graceful fallback while trigger finishes
+      setProfile({
+        id: activeSession.user.id,
+        username:
+          (activeSession.user.user_metadata?.username as string | undefined) ?? 'Calculista',
+        created_at: activeSession.user.created_at,
+        total_battles: 0,
+        wins: 0,
+        losses: 0,
+        best_difficulty: 0,
+        current_streak: 0,
+        best_streak: 0,
+        total_score: 0,
+        settings: {},
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!supabase) {
+      setAuthReady(true);
+      return;
+    }
+
+    let mounted = true;
+    void supabase.auth.getSession().then(async ({ data }) => {
+      if (!mounted) return;
+      setSession(data.session);
+      await loadProfileForSession(data.session);
+      if (mounted) setAuthReady(true);
+    });
+
+    const { data: sub } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      setSession(nextSession);
+      if (event === 'PASSWORD_RECOVERY') {
+        setRecoveryOpen(true);
+      }
+      if (nextSession?.user) {
+        void loadProfileForSession(nextSession);
+      } else {
+        setProfile(null);
+      }
+    });
+
+    return () => {
+      mounted = false;
+      sub.subscription.unsubscribe();
+    };
+  }, [loadProfileForSession]);
+
+  const handleIntroComplete = useCallback(() => {
+    if (introReturnPhase) {
+      setPhase(introReturnPhase);
+      setIntroReturnPhase(null);
+      return;
+    }
+    if (session?.user) {
+      setPhase('calculator');
+    } else {
+      setPhase('auth');
+    }
+  }, [introReturnPhase, session]);
+
+  const handleAuthenticated = useCallback(() => {
+    soundEngine.setMusic('ambient');
+    setPhase('calculator');
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    await signOutUser();
+    setProfile(null);
+    setBattleConfig(null);
+    setOutcome(null);
+    setPhase('auth');
+  }, []);
+
+  const handleTriggerFracture = useCallback((config: BattleConfig, rawExpression: string) => {
+    setBattleConfig(config);
+    setRawExpr(rawExpression);
+    setOutcome(null);
+    setPhase('fracturing');
+  }, []);
+
+  const handleFractureReady = useCallback(() => {
+    setPhase('combat');
+  }, []);
+
+  const handleBattleComplete = useCallback(
+    async (result: BattleResult) => {
+      setOutcome(result);
+      setPhase('outcome');
+
+      if (session?.user) {
+        const synced = await recordBattleOnServer({
+          expression: result.expression,
+          resultValue: result.resultValue,
+          operator: result.operator,
+          difficultyLevel: result.difficultyLevel,
+          won: result.won,
+          survivalMs: result.survivalMs,
+          hpRemaining: result.hpRemaining,
+          attacksDodged: result.attacksDodged,
+        });
+
+        if (synced?.profile) {
+          setProfile(synced.profile);
+        }
+        if (synced?.battle) {
+          setOutcome((prev) =>
+            prev ? { ...prev, rewardPoints: synced.battle!.reward_points } : prev
+          );
+        }
+      }
+    },
+    [session]
+  );
+
+  const handleRetryBattle = useCallback(() => {
+    if (!battleConfig) return;
+    setOutcome(null);
+    const updatedConfig: BattleConfig = {
+      ...battleConfig,
+      streakAtStart: profile?.current_streak ?? 0,
+    };
+    setBattleConfig(updatedConfig);
+    soundEngine.setMusic('combat', updatedConfig.difficulty.level);
+    setPhase('combat');
+  }, [battleConfig, profile?.current_streak]);
+
+  const handleReturnToCalculator = useCallback(() => {
+    setPhase('reforming');
+    window.setTimeout(() => {
+      setOutcome(null);
+      setBattleConfig(null);
+      setTipIndex((i) => (i + 1) % TACTICAL_TIPS.length);
+      setPhase('calculator');
+    }, settings.visual.reduceMotion ? 80 : 580);
+  }, [settings.visual.reduceMotion]);
+
+  const handleReplayIntro = useCallback((from: 'auth' | 'calculator') => {
+    setIntroReturnPhase(from);
+    setPhase('intro');
+  }, []);
+
+  const handleUpdateRecoveryPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await updatePassword(newPasswordInput);
+    setRecoveryStatus(res.message ?? null);
+    if (res.ok) {
+      window.setTimeout(() => {
+        setRecoveryOpen(false);
+        setNewPasswordInput('');
+        setRecoveryStatus(null);
+      }, 1200);
+    }
+  };
+
+  return (
+    <div
+      className={`min-h-dvh w-full rpg-stage-bg text-[var(--text-warm)] relative flex flex-col ${
+        settings.visual.reduceMotion ? 'reduce-motion' : ''
+      }`}
+    >
+      {/* Subtle CRT Scanline Layer */}
+      {settings.visual.effectIntensity > 0.05 && <div className="crt-scanlines" aria-hidden="true" />}
+
+      {/* PHASE: CINEMATIC INTRO */}
+      {phase === 'intro' && (
+        <IntroSequence
+          onComplete={handleIntroComplete}
+          reduceMotion={settings.visual.reduceMotion}
+        />
+      )}
+
+      {/* PHASE: AUTHENTICATION */}
+      {phase === 'auth' && authReady && (
+        <AuthScreen
+          onAuthenticated={handleAuthenticated}
+          onReplayIntro={() => handleReplayIntro('auth')}
+        />
+      )}
+
+      {/* PHASE: MAIN GAME (CALCULATOR + COMBAT) */}
+      {(phase === 'calculator' ||
+        phase === 'fracturing' ||
+        phase === 'combat' ||
+        phase === 'outcome' ||
+        phase === 'reforming') &&
+        !profile && (
+          <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
+            <div className="rpg-panel px-6 py-5 space-y-2 animate-panel-enter">
+              <div className="font-pixel text-xs text-[#f4f4f2] animate-blink-prompt">
+                SINCRONIZANDO CÁMARA...
+              </div>
+              <p className="text-xs font-mono-rpg text-[#9a9aa2]">
+                Cargando archivo del calculista
+              </p>
+            </div>
+          </div>
+        )}
+
+      {(phase === 'calculator' ||
+        phase === 'fracturing' ||
+        phase === 'combat' ||
+        phase === 'outcome' ||
+        phase === 'reforming') &&
+        profile && (
+          <>
+            <TopBar
+              profile={profile}
+              inCombat={phase === 'fracturing' || phase === 'combat' || phase === 'reforming'}
+              onOpenProfile={(tab) => setProfileModalTab(tab)}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onSignOut={handleSignOut}
+            />
+
+            <main
+              className="flex-1 flex flex-col items-center justify-center relative pb-10"
+              style={{
+                transform:
+                  settings.visual.uiScale !== 1
+                    ? `scale(${settings.visual.uiScale})`
+                    : undefined,
+                transformOrigin: 'center center',
+              }}
+            >
+              {phase === 'calculator' && (
+                <div className="animate-panel-enter flex flex-col items-center px-4 py-6">
+                  <CalculatorController
+                    winStreak={profile.current_streak}
+                    disabled={false}
+                    onTriggerFracture={handleTriggerFracture}
+                  />
+
+                  {settings.gameplay.showTips && (
+                    <div className="mt-5 max-w-sm px-3.5 py-2 border border-[#222227] bg-[#0a0a0c]/90 text-[11px] font-mono-rpg text-[#9a9aa2] text-center">
+                      <span className="text-[#f4f4f2] font-display mr-1.5">NOTA:</span>
+                      {TACTICAL_TIPS[tipIndex]}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(phase === 'fracturing' ||
+                phase === 'combat' ||
+                phase === 'outcome' ||
+                phase === 'reforming') &&
+                battleConfig && (
+                  <BattleStage
+                    phase={phase}
+                    config={battleConfig}
+                    rawExpression={rawExpr}
+                    settings={settings}
+                    outcome={outcome}
+                    onFractureReady={handleFractureReady}
+                    onBattleComplete={handleBattleComplete}
+                    onRetry={handleRetryBattle}
+                    onReturnToCalculator={handleReturnToCalculator}
+                  />
+                )}
+            </main>
+
+            {profileModalTab && (
+              <ProfileModal
+                profile={profile}
+                email={session?.user?.email}
+                initialTab={profileModalTab}
+                onClose={() => setProfileModalTab(null)}
+              />
+            )}
+
+            {settingsOpen && (
+              <SettingsModal
+                profile={profile}
+                email={session?.user?.email}
+                settings={settings}
+                onChangeSettings={setSettings}
+                onProfileUpdated={setProfile}
+                onReplayIntro={() => handleReplayIntro('calculator')}
+                onSignOut={handleSignOut}
+                onClose={() => setSettingsOpen(false)}
+              />
+            )}
+          </>
+        )}
+
+      {/* Password Recovery Reset Modal */}
+      {recoveryOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4">
+          <form
+            onSubmit={handleUpdateRecoveryPassword}
+            className="w-full max-w-sm rpg-panel p-5 space-y-4"
+          >
+            <h2 className="font-pixel text-xs text-[#f4f4f2]">NUEVA CONTRASEÑA</h2>
+            <input
+              type="password"
+              value={newPasswordInput}
+              onChange={(e) => setNewPasswordInput(e.target.value)}
+              placeholder="Mínimo 6 caracteres"
+              className="rpg-input"
+            />
+            {recoveryStatus && <p className="text-xs text-[#f4f4f2]">{recoveryStatus}</p>}
+            <div className="flex gap-2">
+              <button type="submit" className="rpg-btn rpg-btn--primary flex-1 text-xs py-2">
+                ACTUALIZAR
+              </button>
+              <button
+                type="button"
+                onClick={() => setRecoveryOpen(false)}
+                className="rpg-btn text-xs py-2"
+              >
+                CERRAR
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Persistent Integrated Credits */}
+      <CreditsBadge />
+    </div>
+  );
+};
+
+export default App;

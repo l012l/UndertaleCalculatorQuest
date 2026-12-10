@@ -1,0 +1,36 @@
+{
+  "name": "undertalecalculatorquest",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/l012l/UndertaleCalculatorQuest/issues"
+  },
+  "homepage": "https://github.com/l012l/UndertaleCalculatorQuest#readme",
+  "dependencies": {
+    "@sentry/react": "^11.25.0",
+    "@supabase/supabase-js": "^2.120.0",
+    "phaser": "^4.2.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  }
+}
