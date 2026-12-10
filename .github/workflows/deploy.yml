@@ -60,6 +60,7 @@ jobs:
             if (
               url.protocol !== 'https:' ||
               url.pathname !== '/' ||
+              !url.hostname.endsWith('.supabase.co') ||
               url.search ||
               url.hash ||
               url.username ||
@@ -106,8 +107,10 @@ jobs:
             .map(file => fs.readFileSync(file, 'utf8'))
             .join('\n');
 
-          const urlFound = contents.includes(process.env.VITE_SUPABASE_URL);
-          const keyFound = contents.includes(process.env.VITE_SUPABASE_ANON_KEY);
+          const configuredUrl = new URL(process.env.VITE_SUPABASE_URL).origin;
+          const configuredKey = process.env.VITE_SUPABASE_ANON_KEY.trim();
+          const urlFound = contents.includes(configuredUrl);
+          const keyFound = contents.includes(configuredKey);
 
           console.log(`Supabase URL included in build: ${urlFound}`);
           console.log(`Supabase key included in build: ${keyFound}`);

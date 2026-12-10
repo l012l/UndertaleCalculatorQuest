@@ -14,6 +14,7 @@ function normalizeSupabaseUrl(value: string | undefined): string | null {
     if (
       url.protocol !== 'https:' ||
       url.pathname !== '/' ||
+      !url.hostname.endsWith('.supabase.co') ||
       url.search ||
       url.hash ||
       url.username ||
