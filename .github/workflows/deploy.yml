@@ -53,6 +53,26 @@ jobs:
             exit 1
           fi
 
+          node --input-type=module <<'NODE'
+          const raw = process.env.VITE_SUPABASE_URL?.trim();
+          try {
+            const url = new URL(raw);
+            if (
+              url.protocol !== 'https:' ||
+              url.pathname !== '/' ||
+              url.search ||
+              url.hash ||
+              url.username ||
+              url.password
+            ) {
+              throw new Error('invalid');
+            }
+          } catch {
+            console.error('Supabase URL must be the project origin without /rest/v1 or other paths.');
+            process.exit(1);
+          }
+          NODE
+
           echo "Supabase variables detected."
 
       - name: Build game
@@ -106,10 +126,10 @@ jobs:
       - name: Upload game
         uses: actions/upload-pages-artifact@v5
         with:
-          name: undertale-calculator-quest
+          name: github-pages
           path: ./dist
 
       - name: Deploy game
         uses: actions/deploy-pages@v5
         with:
-          artifact_name: undertale-calculator-quest
+          artifact_name: github-pages

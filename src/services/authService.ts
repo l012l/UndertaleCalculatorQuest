@@ -108,7 +108,7 @@ export async function signUpWithEmail(
       data: {
         username: username.trim(),
       },
-      emailRedirectTo: window.location.origin,
+      emailRedirectTo: `${window.location.origin}${import.meta.env.BASE_URL}`,
     },
   });
 
@@ -170,7 +170,7 @@ export async function sendPasswordRecovery(email: string): Promise<AuthActionRes
   if (emailErr) return { ok: false, message: emailErr };
 
   const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
-    redirectTo: window.location.origin,
+    redirectTo: `${window.location.origin}${import.meta.env.BASE_URL}`,
   });
 
   if (error) {
