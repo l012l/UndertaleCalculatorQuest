@@ -106,7 +106,10 @@ jobs:
       - name: Upload game
         uses: actions/upload-pages-artifact@v5
         with:
+          name: undertale-calculator-quest
           path: ./dist
 
       - name: Deploy game
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: undertale-calculator-quest
