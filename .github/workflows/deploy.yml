@@ -39,27 +39,66 @@ jobs:
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
         run: |
           if [ -z "$VITE_SUPABASE_URL" ]; then
-            echo "::error::VITE_SUPABASE_URL is missing"
+            echo "::error::Supabase URL is missing"
             exit 1
           fi
 
           if [ -z "$VITE_SUPABASE_ANON_KEY" ]; then
-            echo "::error::VITE_SUPABASE_ANON_KEY is missing"
+            echo "::error::Supabase key is missing"
             exit 1
           fi
 
-          if [[ "$VITE_SUPABASE_URL" != http* ]]; then
-            echo "::error::Supabase URL is invalid"
+          if [[ "$VITE_SUPABASE_URL" != https://* ]]; then
+            echo "::error::Supabase URL must start with https://"
             exit 1
           fi
 
-          echo "Supabase variables detected correctly."
+          echo "Supabase variables detected."
 
       - name: Build game
         run: npm run build
         env:
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+
+      - name: Verify Supabase in built game
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import path from 'node:path';
+
+          const files = [];
+
+          function scan(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) scan(full);
+              else files.push(full);
+            }
+          }
+
+          scan('dist');
+
+          const contents = files
+            .map(file => fs.readFileSync(file, 'utf8'))
+            .join('\n');
+
+          const urlFound = contents.includes(process.env.VITE_SUPABASE_URL);
+          const keyFound = contents.includes(process.env.VITE_SUPABASE_ANON_KEY);
+
+          console.log(`Supabase URL included in build: ${urlFound}`);
+          console.log(`Supabase key included in build: ${keyFound}`);
+
+          if (!urlFound || !keyFound) {
+            console.error('Supabase configuration missing from built files.');
+            process.exit(1);
+          }
+
+          console.log('Supabase configuration successfully included in build.');
+          NODE
 
       - name: Setup Pages
         uses: actions/configure-pages@v6
