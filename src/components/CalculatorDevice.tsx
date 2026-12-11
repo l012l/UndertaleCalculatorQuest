@@ -206,6 +206,7 @@ export interface SharedCalculatorModeProps {
 
 interface CalculatorControllerProps {
   winStreak: number;
+  totalVictories?: number;
   disabled: boolean;
   externalExpression?: string;
   externalResult?: string | null;
@@ -215,6 +216,7 @@ interface CalculatorControllerProps {
 
 export const CalculatorController: React.FC<CalculatorControllerProps> = ({
   winStreak,
+  totalVictories = 0,
   disabled,
   externalExpression,
   externalResult,
@@ -246,12 +248,17 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
     if (!expression.trim()) return null;
     const evalRes = evaluateExpression(expression);
     if (!evalRes.ok) return null;
-    const profile = buildDifficultyProfile(evalRes.value, evalRes.primaryOperator, winStreak);
+    const profile = buildDifficultyProfile(
+      evalRes.value,
+      evalRes.primaryOperator,
+      winStreak,
+      totalVictories
+    );
     return {
       label: `NV.${profile.level}`,
-      isHigh: profile.level >= 5,
+      isHigh: profile.level >= 101,
     };
-  }, [expression, winStreak]);
+  }, [expression, winStreak, totalVictories]);
 
   const flashKey = (keyId: string) => {
     setLocalActiveKey(keyId);
@@ -288,7 +295,12 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
         soundEngine.playEqualsResult();
         setLocalResultPreview(res.formatted);
 
-        const battleConfig = buildDifficultyProfile(res.value, res.primaryOperator, winStreak);
+        const battleConfig = buildDifficultyProfile(
+          res.value,
+          res.primaryOperator,
+          winStreak,
+          totalVictories
+        );
         const config: BattleConfig = {
           expression: res.normalizedExpression,
           formattedResult: res.formatted,
@@ -313,7 +325,7 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
       setLocalExpression(next.expression);
       setLocalResultPreview(next.resultPreview);
     },
-    [disabled, sharedMode, localExpression, localResultPreview, winStreak, onTriggerFracture]
+    [disabled, sharedMode, localExpression, localResultPreview, winStreak, totalVictories, onTriggerFracture]
   );
 
   useEffect(() => {

@@ -2,7 +2,7 @@ import React, { useEffect, useState, useCallback, useRef } from 'react';
 import type { RealtimeChannel, Session } from '@supabase/supabase-js';
 import { supabase } from './services/supabaseClient';
 import { applyCalculatorKey, evaluateExpression } from './calculator/mathEngine';
-import { buildDifficultyProfile } from './game/difficulty';
+import { buildDifficultyProfile, buildDifficultyProfileForLevel } from './game/difficulty';
 import type { CombatScene } from './game/CombatScene';
 import { signOutUser, updatePassword } from './services/authService';
 import {
@@ -63,7 +63,7 @@ import type {
 } from './types/game';
 
 const TACTICAL_TIPS = [
-  'Resultados mayores desbloquean patrones más complejos hasta Nivel 8.',
+  'Resultados mayores, rachas y victorias escalan la dificultad progresivamente hasta Nivel 1000.',
   'Cada operador (+, -, ×, ÷) altera el estilo de ataque de LA MANO DEL RESULTADO.',
   'Mantener una racha de victorias incrementa ligeramente la tensión y la recompensa.',
   'Las operaciones como 125 × 24 o 900 ÷ 3 ponen a prueba distintos reflejos.',
@@ -306,7 +306,7 @@ export const App: React.FC = () => {
 
   const buildCoopBattleConfig = useCallback(
     (sess: GameSessionRecord, userId: string, streak: number): BattleConfig => {
-      const diff = buildDifficultyProfile(sess.result_value, sess.operator, streak);
+      const diff = buildDifficultyProfileForLevel(sess.difficulty_level, sess.operator, streak);
       return {
         expression: sess.expression,
         formattedResult: sess.formatted_result,
@@ -908,7 +908,8 @@ export const App: React.FC = () => {
           const diffProfile = buildDifficultyProfile(
             evalRes.value,
             evalRes.primaryOperator,
-            profile.current_streak
+            profile.current_streak,
+            profile.wins
           );
 
           const startRes = await startCoopBattle({
@@ -1373,6 +1374,7 @@ export const App: React.FC = () => {
                     return (
                       <CalculatorController
                         winStreak={profile.current_streak}
+                        totalVictories={profile.wins}
                         disabled={false}
                         externalExpression={lobby ? sharedCalc.expression : undefined}
                         externalResult={lobby ? sharedCalc.resultPreview : undefined}

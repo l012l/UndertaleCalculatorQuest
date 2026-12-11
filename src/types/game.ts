@@ -278,12 +278,16 @@ export interface LobbySnapshot {
 }
 
 export interface DifficultyProfile {
-  level: number; // 0..8
+  level: number; // 1..1000
+  tierName: string;
   rankTitle: string;
   durationMs: number;
   projectileSpeed: number;
   projectileCountMultiplier: number;
   attackIntervalMs: number;
+  telegraphLeadMs: number;
+  comboChance: number;
+  phaseCount: number;
   unlockedAttacks: AttackId[];
   operatorStyleLabel: string;
   operatorStyleDesc: string;

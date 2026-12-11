@@ -623,14 +623,28 @@ export class CombatScene extends Phaser.Scene {
         ? attackId
         : pool[Math.floor(this.rng() * pool.length)];
 
+    const progressRatio = Math.min(1, this.elapsedMs / Math.max(1, difficulty.durationMs));
+    const activePhase = Math.min(
+      difficulty.phaseCount,
+      1 + Math.floor(progressRatio * difficulty.phaseCount)
+    );
+    const tempoFactor = 1 + (activePhase - 1) * 0.05;
+
     this.attackWaveIndex++;
-    this.currentAttackLabel = ATTACK_LABELS[chosen];
-    this.nextAttackAt = this.elapsedMs + difficulty.attackIntervalMs + 650;
+    this.currentAttackLabel =
+      activePhase > 1
+        ? `${ATTACK_LABELS[chosen]} · F${activePhase}`
+        : ATTACK_LABELS[chosen];
+    this.nextAttackAt =
+      this.elapsedMs + Math.round(difficulty.attackIntervalMs / tempoFactor) + 650;
 
     if (this.attackWaveIndex > 1) {
       this.attacksDodged++;
       if (this.attackWaveIndex % 2 === 0) {
-        this.bossStateText = BOSS_QUIPS[this.attackWaveIndex % BOSS_QUIPS.length];
+        this.bossStateText =
+          activePhase >= 3
+            ? 'Fase crítica: las manos combinan secuencias exactas.'
+            : BOSS_QUIPS[this.attackWaveIndex % BOSS_QUIPS.length];
         this.tweens.add({
           targets: [this.leftHand, this.rightHand],
           scale: 1.2,
@@ -674,7 +688,50 @@ export class CombatScene extends Phaser.Scene {
         break;
     }
 
+    // High-level modular combo layer: offset sparse cross-axis accent preserving dodge lanes
+    if (difficulty.comboChance > 0 && this.rng() < difficulty.comboChance) {
+      this.scheduleSafe(620, () => {
+        this.spawnModularComboAccent(chosen);
+      });
+    }
+
     this.emitTelemetry(true);
+  }
+
+  private spawnModularComboAccent(primary: AttackId): void {
+    const speed = this.hooks.config.difficulty.projectileSpeed * 0.84;
+    if (primary === 'lluvia_cifras' || primary === 'division') {
+      const y = this.arenaY + 52 + this.rng() * (this.arenaH - 104);
+      const fromLeft = this.rng() < 0.5;
+      this.spawnSpriteProjectile(
+        fromLeft ? this.arenaX + 12 : this.arenaX + this.arenaW - 12,
+        y,
+        'proj-shard',
+        {
+          vx: (fromLeft ? 1 : -1) * speed,
+          vy: 0,
+          maxAgeMs: 3600,
+        }
+      );
+      return;
+    }
+
+    const x1 = this.arenaX + this.arenaW * (0.22 + this.rng() * 0.18);
+    const x2 = this.arenaX + this.arenaW * (0.62 + this.rng() * 0.18);
+    for (const x of [x1, x2]) {
+      this.spawnSymbolProjectile(
+        x,
+        this.arenaY + 12,
+        this.rng() < 0.5 ? '×' : '∑',
+        '#b8b8be',
+        {
+          vx: 0,
+          vy: speed,
+          maxAgeMs: 3600,
+        },
+        16
+      );
+    }
   }
 
   // ATAQUE 1: DEDOS DE OPERADOR (Monochrome white/grey symbols)
@@ -1288,11 +1345,14 @@ export class CombatScene extends Phaser.Scene {
     const diff = config.difficulty.level;
     const survivalMs = Math.min(config.difficulty.durationMs, Math.round(this.elapsedMs));
     const rewardPoints = won
-      ? 100 +
-        diff * 75 +
-        this.attacksDodged * 8 +
-        this.hp * 3 +
-        Math.min(config.streakAtStart + 1, 15) * 40
+      ? Math.min(
+          50000,
+          100 +
+            Math.floor(diff * 4.5 + Math.sqrt(diff) * 35) +
+            this.attacksDodged * 8 +
+            this.hp * 3 +
+            Math.min(config.streakAtStart + 1, 15) * 40
+        )
       : 15 + this.attacksDodged * 3 + Math.floor(survivalMs / 1000);
 
     return {

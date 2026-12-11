@@ -1,15 +1,20 @@
 import type { AttackId, BattleConfig, BattleOperator, DifficultyProfile } from '../types/game';
 
-const RANK_TITLES: readonly string[] = [
-  'NV.0 · ECO MÍNIMO',
-  'NV.1 · CHISPA ARITMÉTICA',
-  'NV.2 · FRACTURA LEVE',
-  'NV.3 · TENSIÓN NUMÉRICA',
-  'NV.4 · CORO DE CIFRAS',
-  'NV.5 · UMBRAL CRÍTICO',
-  'NV.6 · PARADOJA ACTIVA',
-  'NV.7 · ABISMO EXPONENCIAL',
-  'NV.8 · SINGULARIDAD FINAL',
+interface DifficultyTier {
+  minLevel: number;
+  maxLevel: number;
+  name: string;
+}
+
+const DIFFICULTY_TIERS: readonly DifficultyTier[] = [
+  { minLevel: 1, maxLevel: 10, name: 'PRINCIPIANTE' },
+  { minLevel: 11, maxLevel: 25, name: 'APRENDIZ' },
+  { minLevel: 26, maxLevel: 50, name: 'INTERMEDIO' },
+  { minLevel: 51, maxLevel: 100, name: 'AVANZADO' },
+  { minLevel: 101, maxLevel: 250, name: 'EXPERTO' },
+  { minLevel: 251, maxLevel: 500, name: 'MAESTRO' },
+  { minLevel: 501, maxLevel: 999, name: 'PESADILLA' },
+  { minLevel: 1000, maxLevel: 1000, name: 'DESAFÍO FINAL' },
 ];
 
 const OPERATOR_STYLES: Record<BattleOperator, { label: string; desc: string }> = {
@@ -39,64 +44,121 @@ export function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
-export function computeDifficultyLevel(resultValue: number): number {
-  const safeAbs = Number.isFinite(resultValue) ? Math.abs(resultValue) : 1e12;
-  const raw = Math.floor(Math.log10(1 + safeAbs) * 2);
-  return clamp(raw, 0, 8);
+export function getDifficultyTier(level: number): DifficultyTier {
+  const safeLevel = Number.isFinite(level) ? clamp(Math.round(level), 1, 1000) : 1;
+  return (
+    DIFFICULTY_TIERS.find((t) => safeLevel >= t.minLevel && safeLevel <= t.maxLevel) ??
+    DIFFICULTY_TIERS[0]
+  );
+}
+
+/**
+ * Logarithmic progression across 1..1000 driven by magnitude, active win streak,
+ * and historical victories. Safe for negatives, 0, NaN, Infinity, and massive values.
+ */
+export function computeDifficultyLevel(
+  resultValue: number,
+  winStreak = 0,
+  totalVictories = 0
+): number {
+  if (Number.isNaN(resultValue)) return 1;
+  if (!Number.isFinite(resultValue)) return 1000;
+
+  const safeAbs = Math.abs(resultValue);
+  const safeStreak = Number.isFinite(winStreak) ? Math.max(0, winStreak) : 0;
+  const safeWins = Number.isFinite(totalVictories) ? Math.max(0, totalVictories) : 0;
+
+  const logVal = Math.log10(1 + safeAbs);
+  const magnitudeScore = 10 * logVal + 4.15 * logVal * logVal;
+  const streakScore = 3.5 * Math.sqrt(safeStreak);
+  const masteryScore = 1.8 * Math.sqrt(safeWins);
+
+  const raw = 1 + Math.floor(magnitudeScore + streakScore + masteryScore);
+  return clamp(raw, 1, 1000);
 }
 
 export function getUnlockedAttacks(level: number, operator: BattleOperator): AttackId[] {
   const pool: AttackId[] = ['dedos_operador', 'lluvia_cifras'];
 
-  if (level >= 1 || operator === '-') pool.push('parentesis_cerrados');
-  if (level >= 2 || operator === '*') pool.push('multiplicacion');
-  if (level >= 3 || operator === '/') pool.push('division');
-  if (level >= 4) pool.push('raiz_cuadrada');
-  if (level >= 5) pool.push('manos_operador');
-  if (level >= 6 || (operator === '-' && level >= 3)) pool.push('resta_vacia');
-  if (level >= 7) pool.push('ecuacion_fracturada');
+  if (level >= 11 || operator === '-') pool.push('parentesis_cerrados');
+  if (level >= 26 || operator === '*') pool.push('multiplicacion');
+  if (level >= 51 || operator === '/') pool.push('division');
+  if (level >= 101) pool.push('raiz_cuadrada');
+  if (level >= 251) pool.push('manos_operador');
+  if (level >= 501 || (operator === '-' && level >= 101)) pool.push('resta_vacia');
+  if (level >= 501 || level === 1000) pool.push('ecuacion_fracturada');
 
-  // Ensure uniqueness while preserving order
   return Array.from(new Set(pool));
 }
 
-export function buildDifficultyProfile(
-  resultValue: number,
+export function buildDifficultyProfileForLevel(
+  levelInput: number,
   operator: BattleOperator,
   winStreak = 0
 ): DifficultyProfile {
-  const level = computeDifficultyLevel(resultValue);
-  const streakBonusLevel = clamp(Math.floor(winStreak / 2), 0, 3);
-  const effectiveIntensity = clamp(level + streakBonusLevel * 0.45, 0, 9.5);
+  const level = clamp(Math.round(Number.isFinite(levelInput) ? levelInput : 1), 1, 1000);
+  const tier = getDifficultyTier(level);
+  const safeStreak = Number.isFinite(winStreak) ? Math.max(0, winStreak) : 0;
+  const streakBonusLevel = clamp(Math.floor(safeStreak / 2), 0, 12);
 
-  // Duration scales from 16s at lvl 0 up to 30s at lvl 8
-  const durationMs = Math.round(16000 + level * 1750);
+  // Normalized progression 0..1 with sublinear ease so progression stays smooth & fair
+  const progress = (level - 1) / 999;
+  const eased = Math.pow(progress, 0.72);
 
-  // Projectile speed stays readable and fair (125..245 px/s)
-  const projectileSpeed = Math.round(clamp(128 + effectiveIntensity * 12.5, 125, 245));
+  // Battle duration scales smoothly from 14.0s (Lv 1) to 32.0s (Lv 1000)
+  const durationMs = Math.round(clamp(14000 + eased * 18000, 14000, 32000));
 
-  // Count multiplier scales smoothly (0.75..1.65)
-  const projectileCountMultiplier = Number(
-    clamp(0.75 + effectiveIntensity * 0.095, 0.75, 1.65).toFixed(2)
+  // Readable projectile velocity bounded cleanly below player responsiveness limits (122..268 px/s)
+  const projectileSpeed = Math.round(
+    clamp(122 + eased * 138 + Math.min(streakBonusLevel, 4) * 2, 122, 268)
   );
 
-  // Interval between attacks (1950ms down to 1050ms, never overwhelming)
-  const attackIntervalMs = Math.round(clamp(1980 - effectiveIntensity * 98, 1050, 2000));
+  // Smooth density scaling (0.75..1.70) while preserving dodge corridors
+  const projectileCountMultiplier = Number(clamp(0.75 + eased * 0.95, 0.75, 1.7).toFixed(2));
+
+  // Wave cadence scales from 1920ms down to 980ms at Lv 1000
+  const attackIntervalMs = Math.round(clamp(1920 - eased * 940, 980, 1920));
+
+  // Visual telegraph anticipation never drops below 320ms even at Level 1000
+  const telegraphLeadMs = Math.round(clamp(460 - eased * 140, 320, 460));
+
+  // Modular layered pattern combos kick in smoothly from Avanzado (Lv 51+) onward
+  const comboChance =
+    level >= 51
+      ? Number(clamp(0.12 + ((level - 51) / 949) * 0.53, 0, 0.65).toFixed(2))
+      : 0;
+
+  // Dynamic phase escalations inside longer high-level encounters
+  const phaseCount = level >= 501 ? 3 : level >= 51 ? 2 : 1;
 
   const style = OPERATOR_STYLES[operator];
 
   return {
     level,
-    rankTitle: RANK_TITLES[level] ?? RANK_TITLES[0],
+    tierName: tier.name,
+    rankTitle: `NV.${level} · ${tier.name}`,
     durationMs,
     projectileSpeed,
     projectileCountMultiplier,
     attackIntervalMs,
+    telegraphLeadMs,
+    comboChance,
+    phaseCount,
     unlockedAttacks: getUnlockedAttacks(level, operator),
     operatorStyleLabel: style.label,
     operatorStyleDesc: style.desc,
     streakBonusLevel,
   };
+}
+
+export function buildDifficultyProfile(
+  resultValue: number,
+  operator: BattleOperator,
+  winStreak = 0,
+  totalVictories = 0
+): DifficultyProfile {
+  const level = computeDifficultyLevel(resultValue, winStreak, totalVictories);
+  return buildDifficultyProfileForLevel(level, operator, winStreak);
 }
 
 export function createBattleConfig(params: {
@@ -105,11 +167,13 @@ export function createBattleConfig(params: {
   resultValue: number;
   operator: BattleOperator;
   winStreak: number;
+  totalVictories?: number;
 }): BattleConfig {
   const difficulty = buildDifficultyProfile(
     params.resultValue,
     params.operator,
-    params.winStreak
+    params.winStreak,
+    params.totalVictories ?? 0
   );
 
   return {

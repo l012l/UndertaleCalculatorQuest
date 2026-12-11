@@ -341,7 +341,7 @@ export const BattleStage: React.FC<BattleStageProps> = ({
             resultPreview={config.formattedResult}
             errorText={null}
             difficultyLabel={`NV.${config.difficulty.level}`}
-            isHighMagnitude={config.difficulty.level >= 5}
+            isHighMagnitude={config.difficulty.level >= 101}
             interactive={false}
             activeKey={null}
             resultAnimated={phase === 'fracturing' && fractureStep === 'result_hold'}
@@ -370,7 +370,7 @@ export const BattleStage: React.FC<BattleStageProps> = ({
             resultPreview={config.formattedResult}
             errorText={null}
             difficultyLabel={`NV.${config.difficulty.level}`}
-            isHighMagnitude={config.difficulty.level >= 5}
+            isHighMagnitude={config.difficulty.level >= 101}
             interactive={false}
             activeKey={null}
             resultAnimated={phase === 'fracturing' && fractureStep === 'result_hold'}
