@@ -176,6 +176,50 @@ export interface GameNotification {
   created_at: string;
 }
 
+export interface LobbyRoom {
+  id: string;
+  code: string;
+  leader_id: string;
+  status: 'waiting' | 'in_battle' | 'closed';
+  max_players: number;
+  leader_disconnected_at: string | null;
+  calc_expression: string;
+  calc_editor_id: string | null;
+  calc_lock_expires_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LobbyMember {
+  id: string;
+  lobby_id: string;
+  user_id: string;
+  is_leader: boolean;
+  join_order: number;
+  connection_status: 'connected' | 'reconnecting';
+  last_seen_at: string;
+  joined_at: string;
+  player: PublicPlayerProfile;
+}
+
+export interface LobbyInvite {
+  id: string;
+  lobby_id: string;
+  inviter_id: string;
+  invitee_id: string;
+  invitee_username: string;
+  invitee_avatar_url: string | null;
+  status: 'pending' | 'accepted' | 'rejected' | 'expired' | 'cancelled';
+  expires_at: string;
+  created_at: string;
+}
+
+export interface LobbySnapshot {
+  room: LobbyRoom;
+  members: LobbyMember[];
+  invites: LobbyInvite[];
+}
+
 export interface DifficultyProfile {
   level: number; // 0..8
   rankTitle: string;

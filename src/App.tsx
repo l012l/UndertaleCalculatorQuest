@@ -12,6 +12,17 @@ import {
 } from './services/profileService';
 import { fetchFriendships } from './services/friendsService';
 import { fetchActiveNotifications } from './services/notificationService';
+import {
+  cancelLobbyInvite,
+  claimLeadershipAfterGrace,
+  createLobby,
+  getCurrentLobby,
+  heartbeatLobby,
+  inviteFriendToLobby,
+  leaveLobby,
+  reportLeaderDisconnect,
+  respondLobbyInvite,
+} from './services/lobbyService';
 import { subscribeGlobalPresence } from './services/presenceService';
 import { soundEngine } from './audio/soundEngine';
 import { IntroSequence } from './components/IntroSequence';
@@ -23,6 +34,8 @@ import { ProfileModal } from './components/ProfileModal';
 import { AvatarCropModal } from './components/AvatarCropModal';
 import { FriendsModal } from './components/FriendsModal';
 import { NotificationsModal } from './components/NotificationsModal';
+import { LobbyPanel } from './components/LobbyPanel';
+import { InviteFriendsModal } from './components/InviteFriendsModal';
 import { SettingsModal } from './components/SettingsModal';
 import { CreditsBadge } from './components/CreditsBadge';
 import type {
@@ -32,6 +45,8 @@ import type {
   FriendshipEntry,
   GameNotification,
   GameSettings,
+  LobbySnapshot,
+  PublicPlayerProfile,
   UserProfile,
 } from './types/game';
 
@@ -66,9 +81,14 @@ export const App: React.FC = () => {
   const [avatarEditorOpen, setAvatarEditorOpen] = useState(false);
   const [friendsModalOpen, setFriendsModalOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const [viewingMemberProfile, setViewingMemberProfile] = useState<PublicPlayerProfile | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [friendships, setFriendships] = useState<FriendshipEntry[]>([]);
   const [notifications, setNotifications] = useState<GameNotification[]>([]);
+  const [lobby, setLobby] = useState<LobbySnapshot | null>(null);
+  const [lobbyOnlineIds, setLobbyOnlineIds] = useState<Set<string>>(new Set());
+  const [lobbyPresenceReady, setLobbyPresenceReady] = useState(false);
   const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(new Set());
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [tipIndex, setTipIndex] = useState(0);
@@ -197,16 +217,27 @@ export const App: React.FC = () => {
     setNotifications(rows);
   }, [session?.user]);
 
-  // Real-time global presence + friendships + notifications changes
+  const refreshLobby = useCallback(async () => {
+    if (!session?.user) {
+      setLobby(null);
+      return;
+    }
+    const snapshot = await getCurrentLobby();
+    setLobby(snapshot);
+  }, [session?.user]);
+
+  // Real-time global presence + friendships + notifications + membership changes
   useEffect(() => {
     if (!supabase || !session?.user || !profile?.username) {
       setFriendships([]);
       setNotifications([]);
+      setLobby(null);
       return;
     }
 
     void refreshFriendships();
     void refreshNotifications();
+    void refreshLobby();
     const unsubPresence = subscribeGlobalPresence(
       session.user.id,
       profile.username,
@@ -241,12 +272,117 @@ export const App: React.FC = () => {
       )
       .subscribe();
 
+    const userLobbyChannel = supabase
+      .channel(`user-lobby-sync:${session.user.id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'lobby_members',
+          filter: `user_id=eq.${session.user.id}`,
+        },
+        () => {
+          void refreshLobby();
+        }
+      )
+      .subscribe();
+
     return () => {
       unsubPresence();
       void supabase?.removeChannel(friendsChannel);
       void supabase?.removeChannel(notificationsChannel);
+      void supabase?.removeChannel(userLobbyChannel);
     };
-  }, [session?.user, profile?.username, refreshFriendships, refreshNotifications]);
+  }, [session?.user, profile?.username, refreshFriendships, refreshNotifications, refreshLobby]);
+
+  // Private active lobby channel: Presence + DB changes + Heartbeat
+  const activeLobbyId = lobby?.room.id ?? null;
+  useEffect(() => {
+    if (!supabase || !session?.user || !activeLobbyId) {
+      setLobbyOnlineIds(new Set());
+      setLobbyPresenceReady(false);
+      return;
+    }
+
+    setLobbyPresenceReady(false);
+    const channel = supabase.channel(`lobby:${activeLobbyId}`, {
+      config: { presence: { key: session.user.id } },
+    });
+
+    channel
+      .on('presence', { event: 'sync' }, () => {
+        const state = channel.presenceState();
+        setLobbyOnlineIds(new Set(Object.keys(state)));
+        setLobbyPresenceReady(true);
+      })
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'lobby_rooms', filter: `id=eq.${activeLobbyId}` },
+        () => {
+          void refreshLobby();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'lobby_members', filter: `lobby_id=eq.${activeLobbyId}` },
+        () => {
+          void refreshLobby();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'lobby_invites', filter: `lobby_id=eq.${activeLobbyId}` },
+        () => {
+          void refreshLobby();
+        }
+      )
+      .subscribe(async (status) => {
+        if (status === 'SUBSCRIBED') {
+          await channel.track({ user_id: session.user.id, joined_at: Date.now() });
+          await heartbeatLobby(activeLobbyId);
+        }
+      });
+
+    const hbTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void heartbeatLobby(activeLobbyId);
+      }
+    }, 3000);
+
+    return () => {
+      window.clearInterval(hbTimer);
+      void supabase?.removeChannel(channel);
+    };
+  }, [activeLobbyId, session?.user, refreshLobby]);
+
+  // Leader disconnect detection & automatic leadership transfer after 12s grace window
+  useEffect(() => {
+    if (!lobby || !session?.user || !lobbyPresenceReady) return;
+    const isLeader = lobby.room.leader_id === session.user.id;
+    if (isLeader) return;
+
+    const leaderOnline = lobbyOnlineIds.has(lobby.room.leader_id);
+    if (!leaderOnline && !lobby.room.leader_disconnected_at) {
+      const detectTimer = window.setTimeout(() => {
+        void reportLeaderDisconnect(lobby.room.id).then((reported) => {
+          if (reported) void refreshLobby();
+        });
+      }, 4500);
+      return () => window.clearTimeout(detectTimer);
+    }
+
+    if (lobby.room.leader_disconnected_at) {
+      const targetAt = new Date(lobby.room.leader_disconnected_at).getTime() + 12500;
+      const waitMs = Math.max(250, targetAt - Date.now());
+      const claimTimer = window.setTimeout(() => {
+        void claimLeadershipAfterGrace(lobby.room.id).then((claimed) => {
+          if (claimed) void refreshLobby();
+        });
+      }, waitMs);
+      return () => window.clearTimeout(claimTimer);
+    }
+  }, [lobby, session?.user, lobbyPresenceReady, lobbyOnlineIds, refreshLobby]);
 
   const handleIntroComplete = useCallback(() => {
     if (introReturnPhase) {
@@ -267,17 +403,100 @@ export const App: React.FC = () => {
   }, []);
 
   const handleSignOut = useCallback(async () => {
+    if (lobby) {
+      await leaveLobby();
+    }
     await setPresenceStatus(false);
     await signOutUser();
     setProfile(null);
     setFriendships([]);
     setNotifications([]);
+    setLobby(null);
     setFriendsModalOpen(false);
     setNotificationsOpen(false);
+    setInviteModalOpen(false);
     setBattleConfig(null);
     setOutcome(null);
     setPhase('auth');
-  }, []);
+  }, [lobby]);
+
+  const handleCreateRoom = useCallback(async () => {
+    if (lobby) {
+      showNotice(`Ya estás en la sala privada #${lobby.room.code}.`);
+      return;
+    }
+    const res = await createLobby(4);
+    if (!res.ok || !res.lobby) {
+      soundEngine.playErrorBeep();
+      showNotice(res.message ?? 'No se pudo crear la sala.');
+      return;
+    }
+    soundEngine.playEqualsResult();
+    setLobby(res.lobby);
+    showNotice(`Sala privada #${res.lobby.room.code} creada.`);
+  }, [lobby, showNotice]);
+
+  const handleOpenInviteFriends = useCallback(async () => {
+    if (!lobby) {
+      const res = await createLobby(4);
+      if (!res.ok || !res.lobby) {
+        soundEngine.playErrorBeep();
+        showNotice(res.message ?? 'No se pudo crear la sala.');
+        return;
+      }
+      setLobby(res.lobby);
+      setInviteModalOpen(true);
+      return;
+    }
+    if (lobby.room.leader_id !== profile?.id) {
+      soundEngine.playErrorBeep();
+      showNotice('Solo el líder de la sala puede enviar invitaciones.');
+      return;
+    }
+    setInviteModalOpen(true);
+  }, [lobby, profile?.id, showNotice]);
+
+  const handleInviteFriendToLobby = useCallback(
+    async (targetUserId: string, _username?: string) => {
+      let current = lobby;
+      if (!current) {
+        const created = await createLobby(4);
+        if (!created.ok || !created.lobby) {
+          return { ok: false, message: created.message ?? 'No se pudo crear la sala.' };
+        }
+        current = created.lobby;
+        setLobby(created.lobby);
+      }
+      const res = await inviteFriendToLobby(current.room.id, targetUserId);
+      if (res.ok) {
+        await refreshLobby();
+      }
+      return res;
+    },
+    [lobby, refreshLobby]
+  );
+
+  const handleRespondRoomInvite = useCallback(
+    async (inviteId: string, accept: boolean) => {
+      const res = await respondLobbyInvite(inviteId, accept);
+      if (res.ok && accept && res.lobby) {
+        setLobby(res.lobby);
+        showNotice(`Te has unido a la sala #${res.lobby.room.code}.`);
+      }
+      await refreshNotifications();
+      return res;
+    },
+    [refreshNotifications, showNotice]
+  );
+
+  const handleLeaveLobby = useCallback(async () => {
+    const res = await leaveLobby();
+    if (res.ok) {
+      setLobby(null);
+      setInviteModalOpen(false);
+      showNotice('Has abandonado la sala privada.');
+    }
+  }, [showNotice]);
 
   const handleTriggerFracture = useCallback((config: BattleConfig, rawExpression: string) => {
     setBattleConfig(config);
@@ -414,6 +633,7 @@ export const App: React.FC = () => {
             <TopBar
               profile={profile}
               inCombat={phase === 'fracturing' || phase === 'combat' || phase === 'reforming'}
+              inLobby={Boolean(lobby)}
               unreadNotifications={
                 notifications.filter((n) => {
                   const notExpired =
@@ -430,8 +650,8 @@ export const App: React.FC = () => {
               }
               onOpenFriends={() => setFriendsModalOpen(true)}
               onOpenNotifications={() => setNotificationsOpen(true)}
-              onCreateRoom={() => showNotice('Salas privadas: en preparación (Fase 5).')}
-              onInviteFriends={() => showNotice('Invitaciones a sala: en preparación (Fase 5).')}
+              onCreateRoom={handleCreateRoom}
+              onInviteFriends={handleOpenInviteFriends}
               onOpenProfile={(tab) => setProfileModalTab(tab)}
               onOpenAvatarEditor={() => setAvatarEditorOpen(true)}
               onOpenSettings={() => setSettingsOpen(true)}
@@ -455,7 +675,26 @@ export const App: React.FC = () => {
               }}
             >
               {phase === 'calculator' && (
-                <div className="animate-panel-enter flex flex-col items-center px-4 py-6">
+                <div className="animate-panel-enter flex flex-col items-center px-4 py-6 w-full max-w-[740px]">
+                  {lobby && (
+                    <LobbyPanel
+                      lobby={lobby}
+                      currentUserId={profile.id}
+                      lobbyOnlineIds={lobbyOnlineIds}
+                      canStartBattle
+                      onOpenInviteModal={() => setInviteModalOpen(true)}
+                      onCancelInvite={async (inviteId) => {
+                        await cancelLobbyInvite(inviteId);
+                        await refreshLobby();
+                      }}
+                      onLeaveLobby={handleLeaveLobby}
+                      onStartBattle={() => {
+                        showNotice('Usa = en la calculadora inferior (sincronización co-op en Fases 7-8).');
+                      }}
+                      onViewPlayer={(p) => setViewingMemberProfile(p)}
+                    />
+                  )}
+
                   <CalculatorController
                     winStreak={profile.current_streak}
                     disabled={false}
@@ -513,7 +752,18 @@ export const App: React.FC = () => {
                 currentUserId={profile.id}
                 friendships={friendships}
                 onlineUserIds={onlineUserIds}
+                canInviteToRoom={!lobby || lobby.room.leader_id === profile.id}
                 onRefreshFriendships={refreshFriendships}
+                onInviteFriend={async (targetPlayer) => {
+                  const res = await handleInviteFriendToLobby(targetPlayer.id, targetPlayer.username);
+                  if (res.ok) {
+                    showNotice(`Invitación enviada a ${targetPlayer.username}.`);
+                    setFriendsModalOpen(false);
+                  } else {
+                    soundEngine.playErrorBeep();
+                    showNotice(res.message ?? 'No se pudo invitar a la sala.');
+                  }
+                }}
                 onNotify={showNotice}
                 onClose={() => setFriendsModalOpen(false)}
               />
@@ -524,7 +774,31 @@ export const App: React.FC = () => {
                 notifications={notifications}
                 onRefreshNotifications={refreshNotifications}
                 onRefreshFriendships={refreshFriendships}
+                onRespondRoomInvite={handleRespondRoomInvite}
                 onClose={() => setNotificationsOpen(false)}
+              />
+            )}
+
+            {inviteModalOpen && lobby && (
+              <InviteFriendsModal
+                friendships={friendships}
+                onlineUserIds={onlineUserIds}
+                lobbyMembers={lobby.members}
+                pendingInvites={lobby.invites}
+                onInviteFriend={handleInviteFriendToLobby}
+                onCancelInvite={async (inviteId) => {
+                  await cancelLobbyInvite(inviteId);
+                  await refreshLobby();
+                }}
+                onClose={() => setInviteModalOpen(false)}
+              />
+            )}
+
+            {viewingMemberProfile && (
+              <ProfileModal
+                profile={viewingMemberProfile}
+                isOwnProfile={viewingMemberProfile.id === profile.id}
+                onClose={() => setViewingMemberProfile(null)}
               />
             )}
 
