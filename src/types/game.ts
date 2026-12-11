@@ -99,6 +99,29 @@ export interface PublicPlayerProfile {
   created_at: string;
 }
 
+export type FriendRelationStatus =
+  | 'none'
+  | 'pending_sent'
+  | 'pending_received'
+  | 'accepted'
+  | 'blocked';
+
+export interface PlayerSearchResult extends PublicPlayerProfile {
+  friendship_id: string | null;
+  relation_status: FriendRelationStatus;
+}
+
+export interface FriendshipEntry {
+  friendship_id: string;
+  requester_id: string;
+  addressee_id: string;
+  status: 'pending' | 'accepted' | 'blocked';
+  blocked_by: string | null;
+  created_at: string;
+  updated_at: string;
+  player: PublicPlayerProfile;
+}
+
 export interface BattleRecord {
   id: string;
   user_id: string;
@@ -124,6 +147,34 @@ export type AttackId =
   | 'manos_operador'
   | 'ecuacion_fracturada'
   | 'resta_vacia';
+
+export interface NotificationPayload {
+  friendship_id?: string;
+  invite_id?: string;
+  lobby_id?: string;
+  lobby_code?: string;
+  from_user_id?: string;
+  from_username?: string;
+  from_avatar_url?: string | null;
+  [key: string]: unknown;
+}
+
+export type NotificationType = 'friend_request' | 'room_invite' | 'lobby_join' | 'lobby_update';
+
+export interface GameNotification {
+  id: string;
+  user_id: string;
+  actor_id: string | null;
+  type: NotificationType;
+  title: string;
+  body: string;
+  payload: NotificationPayload;
+  dedupe_key: string | null;
+  expires_at: string | null;
+  read_at: string | null;
+  resolved_at: string | null;
+  created_at: string;
+}
 
 export interface DifficultyProfile {
   level: number; // 0..8

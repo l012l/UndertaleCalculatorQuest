@@ -10,6 +10,9 @@ import {
   saveLocalSettings,
   setPresenceStatus,
 } from './services/profileService';
+import { fetchFriendships } from './services/friendsService';
+import { fetchActiveNotifications } from './services/notificationService';
+import { subscribeGlobalPresence } from './services/presenceService';
 import { soundEngine } from './audio/soundEngine';
 import { IntroSequence } from './components/IntroSequence';
 import { AuthScreen } from './components/AuthScreen';
@@ -18,12 +21,16 @@ import { CalculatorController } from './components/CalculatorDevice';
 import { BattleStage } from './components/BattleStage';
 import { ProfileModal } from './components/ProfileModal';
 import { AvatarCropModal } from './components/AvatarCropModal';
+import { FriendsModal } from './components/FriendsModal';
+import { NotificationsModal } from './components/NotificationsModal';
 import { SettingsModal } from './components/SettingsModal';
 import { CreditsBadge } from './components/CreditsBadge';
 import type {
   AppPhase,
   BattleConfig,
   BattleResult,
+  FriendshipEntry,
+  GameNotification,
   GameSettings,
   UserProfile,
 } from './types/game';
@@ -54,10 +61,15 @@ export const App: React.FC = () => {
   const [rawExpr, setRawExpr] = useState<string>('');
   const [outcome, setOutcome] = useState<BattleResult | null>(null);
 
-  // Modals
+  // Modals & Social state
   const [profileModalTab, setProfileModalTab] = useState<'profile' | 'stats' | null>(null);
   const [avatarEditorOpen, setAvatarEditorOpen] = useState(false);
+  const [friendsModalOpen, setFriendsModalOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [friendships, setFriendships] = useState<FriendshipEntry[]>([]);
+  const [notifications, setNotifications] = useState<GameNotification[]>([]);
+  const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(new Set());
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [tipIndex, setTipIndex] = useState(0);
 
@@ -167,6 +179,75 @@ export const App: React.FC = () => {
     };
   }, [session?.user]);
 
+  const refreshFriendships = useCallback(async () => {
+    if (!session?.user) {
+      setFriendships([]);
+      return;
+    }
+    const rows = await fetchFriendships();
+    setFriendships(rows);
+  }, [session?.user]);
+
+  const refreshNotifications = useCallback(async () => {
+    if (!session?.user) {
+      setNotifications([]);
+      return;
+    }
+    const rows = await fetchActiveNotifications();
+    setNotifications(rows);
+  }, [session?.user]);
+
+  // Real-time global presence + friendships + notifications changes
+  useEffect(() => {
+    if (!supabase || !session?.user || !profile?.username) {
+      setFriendships([]);
+      setNotifications([]);
+      return;
+    }
+
+    void refreshFriendships();
+    void refreshNotifications();
+    const unsubPresence = subscribeGlobalPresence(
+      session.user.id,
+      profile.username,
+      setOnlineUserIds
+    );
+
+    const friendsChannel = supabase
+      .channel(`friends-sync:${session.user.id}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'friendships' },
+        () => {
+          void refreshFriendships();
+          void refreshNotifications();
+        }
+      )
+      .subscribe();
+
+    const notificationsChannel = supabase
+      .channel(`notifications-sync:${session.user.id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'notifications',
+          filter: `user_id=eq.${session.user.id}`,
+        },
+        () => {
+          void refreshNotifications();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      unsubPresence();
+      void supabase?.removeChannel(friendsChannel);
+      void supabase?.removeChannel(notificationsChannel);
+    };
+  }, [session?.user, profile?.username, refreshFriendships, refreshNotifications]);
+
   const handleIntroComplete = useCallback(() => {
     if (introReturnPhase) {
       setPhase(introReturnPhase);
@@ -189,6 +270,10 @@ export const App: React.FC = () => {
     await setPresenceStatus(false);
     await signOutUser();
     setProfile(null);
+    setFriendships([]);
+    setNotifications([]);
+    setFriendsModalOpen(false);
+    setNotificationsOpen(false);
     setBattleConfig(null);
     setOutcome(null);
     setPhase('auth');
@@ -329,8 +414,22 @@ export const App: React.FC = () => {
             <TopBar
               profile={profile}
               inCombat={phase === 'fracturing' || phase === 'combat' || phase === 'reforming'}
-              onOpenFriends={() => showNotice('Sistema de amigos: en preparación (Fase 3).')}
-              onOpenNotifications={() => showNotice('Notificaciones: en preparación (Fase 4).')}
+              unreadNotifications={
+                notifications.filter((n) => {
+                  const notExpired =
+                    !n.expires_at || new Date(n.expires_at).getTime() > Date.now();
+                  const isActionable =
+                    n.type === 'friend_request' || n.type === 'room_invite';
+                  return notExpired && (!n.read_at || isActionable);
+                }).length
+              }
+              pendingRequestsCount={
+                friendships.filter(
+                  (f) => f.status === 'pending' && f.addressee_id === profile.id
+                ).length
+              }
+              onOpenFriends={() => setFriendsModalOpen(true)}
+              onOpenNotifications={() => setNotificationsOpen(true)}
               onCreateRoom={() => showNotice('Salas privadas: en preparación (Fase 5).')}
               onInviteFriends={() => showNotice('Invitaciones a sala: en preparación (Fase 5).')}
               onOpenProfile={(tab) => setProfileModalTab(tab)}
@@ -406,6 +505,26 @@ export const App: React.FC = () => {
                 profile={profile}
                 onProfileUpdated={setProfile}
                 onClose={() => setAvatarEditorOpen(false)}
+              />
+            )}
+
+            {friendsModalOpen && (
+              <FriendsModal
+                currentUserId={profile.id}
+                friendships={friendships}
+                onlineUserIds={onlineUserIds}
+                onRefreshFriendships={refreshFriendships}
+                onNotify={showNotice}
+                onClose={() => setFriendsModalOpen(false)}
+              />
+            )}
+
+            {notificationsOpen && (
+              <NotificationsModal
+                notifications={notifications}
+                onRefreshNotifications={refreshNotifications}
+                onRefreshFriendships={refreshFriendships}
+                onClose={() => setNotificationsOpen(false)}
               />
             )}
 
