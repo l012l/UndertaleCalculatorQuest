@@ -59,14 +59,44 @@ export interface UserProfile {
   username: string;
   created_at: string;
   updated_at?: string;
+  avatar_url?: string | null;
+  avatar_path?: string | null;
+  level: number;
+  xp: number;
   total_battles: number;
   wins: number;
   losses: number;
   best_difficulty: number;
+  max_level_reached: number;
+  max_level_cleared: number;
+  personal_record: number;
   current_streak: number;
   best_streak: number;
   total_score: number;
+  is_online?: boolean;
+  last_seen_at?: string;
   settings: Partial<GameSettings>;
+}
+
+export interface PublicPlayerProfile {
+  id: string;
+  username: string;
+  avatar_url?: string | null;
+  level: number;
+  xp: number;
+  total_battles: number;
+  wins: number;
+  losses: number;
+  best_difficulty: number;
+  max_level_reached: number;
+  max_level_cleared: number;
+  personal_record: number;
+  current_streak: number;
+  best_streak: number;
+  total_score: number;
+  is_online: boolean;
+  last_seen_at: string;
+  created_at: string;
 }
 
 export interface BattleRecord {

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 
 interface IconProps {
   size?: number;
@@ -43,6 +43,75 @@ export const PixelGearIcon: React.FC<IconProps> = ({ size = 16, className = '' }
   </svg>
 );
 
+/** Minimalist pixel friends icon */
+export const PixelFriendsIcon: React.FC<IconProps> = ({ size = 16, className = '' }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 16 16"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    shapeRendering="crispEdges"
+  >
+    <path
+      d="M4 3H7V6H4V3ZM2 8H9V13H7V10H4V13H2V8ZM10 4H13V7H10V4ZM10 9H14V13H12V11H10V9Z"
+      fill="currentColor"
+    />
+  </svg>
+);
+
+/** Minimalist pixel notification bell icon */
+export const PixelBellIcon: React.FC<IconProps> = ({ size = 16, className = '' }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 16 16"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    shapeRendering="crispEdges"
+  >
+    <path
+      d="M7 1H9V3H11V5H12V10H14V12H2V10H4V5H5V3H7V1ZM6 13H10V15H6V13Z"
+      fill="currentColor"
+    />
+  </svg>
+);
+
+/** Minimalist pixel plus icon */
+export const PixelPlusIcon: React.FC<IconProps> = ({ size = 16, className = '' }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 16 16"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    shapeRendering="crispEdges"
+  >
+    <path d="M7 2H9V7H14V9H9V14H7V9H2V7H7V2Z" fill="currentColor" />
+  </svg>
+);
+
+/** Small monochrome pixel crown for room leader */
+export const PixelCrownIcon: React.FC<IconProps> = ({ size = 14, className = '' }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 16 12"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    shapeRendering="crispEdges"
+  >
+    <path
+      d="M1 2H3V5H5V3H7V1H9V3H11V5H13V2H15V10H1V2ZM3 11H13V12H3V11Z"
+      fill="currentColor"
+    />
+  </svg>
+);
+
 /** Deterministic monochrome pixel sigil avatar derived from username */
 export const PixelAvatarBadge: React.FC<{ username: string; size?: number }> = ({
   username,
@@ -68,12 +137,67 @@ export const PixelAvatarBadge: React.FC<{ username: string; size?: number }> = (
       height={size}
       viewBox="0 0 7 7"
       shapeRendering="crispEdges"
-      className="border border-[#383840]"
+      className="border border-[#383840] shrink-0"
       style={{ backgroundColor: '#0e0e11' }}
     >
       {cells.map((c, idx) => (
         <rect key={idx} x={c.x + 1} y={c.y + 1} width={1} height={1} fill={fg} />
       ))}
     </svg>
+  );
+};
+
+/** Unified square player avatar: renders custom uploaded photo or deterministic pixel fallback */
+export const PlayerAvatar: React.FC<{
+  username: string;
+  avatarUrl?: string | null;
+  size?: number;
+  online?: boolean;
+  showOnlineDot?: boolean;
+  className?: string;
+}> = ({
+  username,
+  avatarUrl,
+  size = 28,
+  online = false,
+  showOnlineDot = false,
+  className = '',
+}) => {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [avatarUrl]);
+
+  const dotSize = Math.max(6, Math.round(size * 0.24));
+
+  return (
+    <span
+      className={`relative inline-flex items-center justify-center shrink-0 ${className}`}
+      style={{ width: size, height: size }}
+    >
+      {avatarUrl && !imgFailed ? (
+        <img
+          src={avatarUrl}
+          alt={`Avatar de ${username}`}
+          width={size}
+          height={size}
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-cover border border-[#3a3a44] bg-[#0c0c0f]"
+        />
+      ) : (
+        <PixelAvatarBadge username={username} size={size} />
+      )}
+      {showOnlineDot && (
+        <span
+          aria-label={online ? 'Conectado' : 'Desconectado'}
+          title={online ? 'En línea' : 'Desconectado'}
+          className={`absolute -bottom-0.5 -right-0.5 border border-[#050506] ${
+            online ? 'bg-[#f4f4f2]' : 'bg-[#46464f]'
+          }`}
+          style={{ width: dotSize, height: dotSize }}
+        />
+      )}
+    </span>
   );
 };

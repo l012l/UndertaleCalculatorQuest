@@ -8,6 +8,7 @@ import {
   mergeSettings,
   recordBattleOnServer,
   saveLocalSettings,
+  setPresenceStatus,
 } from './services/profileService';
 import { soundEngine } from './audio/soundEngine';
 import { IntroSequence } from './components/IntroSequence';
@@ -16,6 +17,7 @@ import { TopBar } from './components/TopBar';
 import { CalculatorController } from './components/CalculatorDevice';
 import { BattleStage } from './components/BattleStage';
 import { ProfileModal } from './components/ProfileModal';
+import { AvatarCropModal } from './components/AvatarCropModal';
 import { SettingsModal } from './components/SettingsModal';
 import { CreditsBadge } from './components/CreditsBadge';
 import type {
@@ -54,8 +56,17 @@ export const App: React.FC = () => {
 
   // Modals
   const [profileModalTab, setProfileModalTab] = useState<'profile' | 'stats' | null>(null);
+  const [avatarEditorOpen, setAvatarEditorOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [tipIndex, setTipIndex] = useState(0);
+
+  const showNotice = useCallback((msg: string) => {
+    setStatusNotice(msg);
+    window.setTimeout(() => {
+      setStatusNotice((prev) => (prev === msg ? null : prev));
+    }, 3200);
+  }, []);
 
   // Apply settings to audio & CSS variables
   useEffect(() => {
@@ -84,16 +95,25 @@ export const App: React.FC = () => {
         username:
           (activeSession.user.user_metadata?.username as string | undefined) ?? 'Calculista',
         created_at: activeSession.user.created_at,
+        avatar_url: null,
+        avatar_path: null,
+        level: 1,
+        xp: 0,
         total_battles: 0,
         wins: 0,
         losses: 0,
         best_difficulty: 0,
+        max_level_reached: 1,
+        max_level_cleared: 0,
+        personal_record: 0,
         current_streak: 0,
         best_streak: 0,
         total_score: 0,
+        is_online: true,
         settings: {},
       });
     }
+    void setPresenceStatus(true);
   }, []);
 
   useEffect(() => {
@@ -128,6 +148,25 @@ export const App: React.FC = () => {
     };
   }, [loadProfileForSession]);
 
+  // Mark presence offline when tab closes
+  useEffect(() => {
+    if (!session?.user) return;
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void setPresenceStatus(true);
+      }
+    };
+    const onPageHide = () => {
+      void setPresenceStatus(false);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [session?.user]);
+
   const handleIntroComplete = useCallback(() => {
     if (introReturnPhase) {
       setPhase(introReturnPhase);
@@ -147,6 +186,7 @@ export const App: React.FC = () => {
   }, []);
 
   const handleSignOut = useCallback(async () => {
+    await setPresenceStatus(false);
     await signOutUser();
     setProfile(null);
     setBattleConfig(null);
@@ -289,10 +329,21 @@ export const App: React.FC = () => {
             <TopBar
               profile={profile}
               inCombat={phase === 'fracturing' || phase === 'combat' || phase === 'reforming'}
+              onOpenFriends={() => showNotice('Sistema de amigos: en preparación (Fase 3).')}
+              onOpenNotifications={() => showNotice('Notificaciones: en preparación (Fase 4).')}
+              onCreateRoom={() => showNotice('Salas privadas: en preparación (Fase 5).')}
+              onInviteFriends={() => showNotice('Invitaciones a sala: en preparación (Fase 5).')}
               onOpenProfile={(tab) => setProfileModalTab(tab)}
+              onOpenAvatarEditor={() => setAvatarEditorOpen(true)}
               onOpenSettings={() => setSettingsOpen(true)}
               onSignOut={handleSignOut}
             />
+
+            {statusNotice && (
+              <div className="fixed top-16 right-4 z-50 px-3.5 py-2 rpg-panel text-xs font-mono-rpg text-[#f4f4f2] animate-panel-enter">
+                {statusNotice}
+              </div>
+            )}
 
             <main
               className="flex-1 flex flex-col items-center justify-center relative pb-10"
@@ -343,9 +394,18 @@ export const App: React.FC = () => {
             {profileModalTab && (
               <ProfileModal
                 profile={profile}
-                email={session?.user?.email}
+                isOwnProfile
                 initialTab={profileModalTab}
+                onProfileUpdated={setProfile}
                 onClose={() => setProfileModalTab(null)}
+              />
+            )}
+
+            {avatarEditorOpen && (
+              <AvatarCropModal
+                profile={profile}
+                onProfileUpdated={setProfile}
+                onClose={() => setAvatarEditorOpen(false)}
               />
             )}
 

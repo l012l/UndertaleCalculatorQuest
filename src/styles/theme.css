@@ -91,6 +91,7 @@ textarea {
   animation: bgGridDrift 22s linear infinite;
 }
 
+@layer components {
 /* Monochrome RPG Chamber Frame (no SaaS cards) */
 .rpg-panel {
   position: relative;
@@ -227,6 +228,7 @@ textarea {
 .rpg-input:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
 }
 
 /* Subtle CRT scanline texture */

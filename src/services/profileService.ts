@@ -5,8 +5,13 @@ import {
   type BattleOperator,
   type BattleRecord,
   type GameSettings,
+  type PublicPlayerProfile,
   type UserProfile,
 } from '../types/game';
+
+const AVATAR_BUCKET = 'avatars';
+const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MB
+const ALLOWED_AVATAR_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
 const LOCAL_SETTINGS_KEY = 'calculator_fracture_settings_v1';
 
@@ -163,4 +168,115 @@ export async function fetchRecentBattles(userId: string, limit = 8): Promise<Bat
     return [];
   }
   return (data as BattleRecord[]) ?? [];
+}
+
+export async function fetchPublicProfile(userId: string): Promise<PublicPlayerProfile | null> {
+  if (!supabase) return null;
+  const { data, error } = await supabase
+    .from('player_profiles')
+    .select('*')
+    .eq('id', userId)
+    .maybeSingle();
+
+  if (error) {
+    captureGameError(error, { action: 'fetchPublicProfile', userId });
+    return null;
+  }
+  return data as PublicPlayerProfile | null;
+}
+
+export async function setPresenceStatus(online: boolean): Promise<void> {
+  if (!supabase) return;
+  const { error } = await supabase.rpc('set_presence_status', { p_online: online });
+  if (error) {
+    captureGameError(error, { action: 'setPresenceStatus', online });
+  }
+}
+
+export async function uploadUserAvatar(
+  userId: string,
+  blob: Blob,
+  oldAvatarPath?: string | null
+): Promise<{ ok: boolean; profile?: UserProfile; message?: string }> {
+  if (!supabase) {
+    return { ok: false, message: 'Sin conexión con Supabase.' };
+  }
+
+  if (!ALLOWED_AVATAR_TYPES.has(blob.type)) {
+    return { ok: false, message: 'Formato no permitido. Usa PNG, JPG o WEBP.' };
+  }
+  if (blob.size <= 0 || blob.size > MAX_AVATAR_BYTES) {
+    return { ok: false, message: 'La imagen recortada supera el límite de 2 MB.' };
+  }
+
+  const ext = blob.type === 'image/png' ? 'png' : blob.type === 'image/jpeg' ? 'jpg' : 'webp';
+  const filePath = `${userId}/avatar-${Date.now()}.${ext}`;
+
+  const { error: uploadError } = await supabase.storage
+    .from(AVATAR_BUCKET)
+    .upload(filePath, blob, {
+      contentType: blob.type,
+      cacheControl: '3600',
+      upsert: false,
+    });
+
+  if (uploadError) {
+    captureGameError(uploadError, { action: 'uploadUserAvatar:upload', userId });
+    return { ok: false, message: 'No se pudo subir la imagen al almacenamiento.' };
+  }
+
+  const { data: pub } = supabase.storage.from(AVATAR_BUCKET).getPublicUrl(filePath);
+  const publicUrl = pub.publicUrl;
+
+  const { data: updated, error: updateError } = await supabase
+    .from('profiles')
+    .update({
+      avatar_path: filePath,
+      avatar_url: publicUrl,
+    })
+    .eq('id', userId)
+    .select('*')
+    .single();
+
+  if (updateError) {
+    captureGameError(updateError, { action: 'uploadUserAvatar:profileUpdate', userId });
+    await supabase.storage.from(AVATAR_BUCKET).remove([filePath]);
+    return { ok: false, message: 'No se pudo vincular el avatar al perfil.' };
+  }
+
+  if (oldAvatarPath && oldAvatarPath !== filePath && oldAvatarPath.startsWith(`${userId}/`)) {
+    await supabase.storage.from(AVATAR_BUCKET).remove([oldAvatarPath]);
+  }
+
+  return { ok: true, profile: updated as UserProfile };
+}
+
+export async function removeUserAvatar(
+  userId: string,
+  oldAvatarPath?: string | null
+): Promise<{ ok: boolean; profile?: UserProfile; message?: string }> {
+  if (!supabase) {
+    return { ok: false, message: 'Sin conexión con Supabase.' };
+  }
+
+  const { data: updated, error } = await supabase
+    .from('profiles')
+    .update({
+      avatar_path: null,
+      avatar_url: null,
+    })
+    .eq('id', userId)
+    .select('*')
+    .single();
+
+  if (error) {
+    captureGameError(error, { action: 'removeUserAvatar', userId });
+    return { ok: false, message: 'No se pudo eliminar la fotografía del perfil.' };
+  }
+
+  if (oldAvatarPath && oldAvatarPath.startsWith(`${userId}/`)) {
+    await supabase.storage.from(AVATAR_BUCKET).remove([oldAvatarPath]);
+  }
+
+  return { ok: true, profile: updated as UserProfile };
 }
