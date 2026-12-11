@@ -111,6 +111,7 @@ export class CombatScene extends Phaser.Scene {
   private keyMap: Record<string, Phaser.Input.Keyboard.Key> = {};
   private arrowKeys!: Phaser.Types.Input.Keyboard.CursorKeys;
   private activeTimers: Phaser.Time.TimerEvent[] = [];
+  private sceneCreated = false;
 
   constructor(hooks: CombatSceneHooks) {
     super({ key: 'CombatScene' });
@@ -125,7 +126,9 @@ export class CombatScene extends Phaser.Scene {
     this.hooks.screenShakeEnabled = screenShakeEnabled;
     this.hooks.reduceMotion = reduceMotion;
     this.hooks.keyBindings = keyBindings;
-    this.setupCustomKeys();
+    if (this.sceneCreated && this.input?.keyboard) {
+      this.setupCustomKeys();
+    }
   }
 
   public create(): void {
@@ -315,11 +318,12 @@ export class CombatScene extends Phaser.Scene {
       this
     );
 
-    if (this.input.keyboard) {
+    if (this.input?.keyboard) {
       this.arrowKeys = this.input.keyboard.createCursorKeys();
       this.setupCustomKeys();
     }
 
+    this.sceneCreated = true;
     this.emitTelemetry(true);
   }
 
@@ -333,7 +337,7 @@ export class CombatScene extends Phaser.Scene {
   }
 
   private setupCustomKeys(): void {
-    if (!this.input.keyboard) return;
+    if (!this.input?.keyboard) return;
     for (const k of this.customAddedKeys) {
       this.input.keyboard.removeKey(k, true);
     }
@@ -374,6 +378,7 @@ export class CombatScene extends Phaser.Scene {
     hp: number,
     alive: boolean
   ): void {
+    if (!this.sceneCreated || this.ended) return;
     const actor = this.remoteHearts.get(userId);
     if (!actor) return;
     actor.targetX = Phaser.Math.Clamp(x, this.arenaX + 12, this.arenaX + this.arenaW - 12);
@@ -386,6 +391,7 @@ export class CombatScene extends Phaser.Scene {
 
   public syncCoopParticipants(participants: GameSessionParticipant[]): void {
     this.hooks.config.participants = participants;
+    if (!this.sceneCreated || this.ended) return;
     for (const p of participants) {
       if (p.user_id === this.hooks.config.localUserId) continue;
       const actor = this.remoteHearts.get(p.user_id);
@@ -400,6 +406,15 @@ export class CombatScene extends Phaser.Scene {
 
   public forceTeamOutcome(won: boolean, rewardOverride?: number, allSurvived?: boolean, bonusPoints?: number): void {
     if (this.ended) return;
+    if (!this.sceneCreated) {
+      this.ended = true;
+      const res = this.buildResult(won);
+      if (rewardOverride !== undefined) res.rewardPoints = rewardOverride;
+      if (allSurvived !== undefined) res.allSurvived = allSurvived;
+      if (bonusPoints !== undefined) res.bonusPoints = bonusPoints;
+      this.hooks.onBattleComplete(res);
+      return;
+    }
     if (won) {
       this.ended = true;
       this.clearAllCombatTimersAndBullets();

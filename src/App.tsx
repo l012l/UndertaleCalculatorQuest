@@ -2,6 +2,8 @@ import React, { useEffect, useState, useCallback, useRef } from 'react';
 import type { RealtimeChannel, Session } from '@supabase/supabase-js';
 import { supabase } from './services/supabaseClient';
 import { applyCalculatorKey, evaluateExpression } from './calculator/mathEngine';
+import { buildDifficultyProfile } from './game/difficulty';
+import type { CombatScene } from './game/CombatScene';
 import { signOutUser, updatePassword } from './services/authService';
 import {
   fetchUserProfile,
@@ -16,14 +18,18 @@ import { fetchActiveNotifications } from './services/notificationService';
 import {
   cancelLobbyInvite,
   claimLeadershipAfterGrace,
+  completeCoopBattle,
   createLobby,
   getCurrentLobby,
   heartbeatLobby,
   inviteFriendToLobby,
   leaveLobby,
+  markCoopSessionActive,
   releaseLobbyCalcTurn,
+  reportCoopPlayerState,
   reportLeaderDisconnect,
   respondLobbyInvite,
+  startCoopBattle,
   submitLobbyCalcInput,
 } from './services/lobbyService';
 import { subscribeGlobalPresence } from './services/presenceService';
@@ -45,8 +51,10 @@ import type {
   AppPhase,
   BattleConfig,
   BattleResult,
+  CoopHeartSnapshot,
   FriendshipEntry,
   GameNotification,
+  GameSessionRecord,
   GameSettings,
   LobbySnapshot,
   PublicPlayerProfile,
@@ -111,6 +119,17 @@ export const App: React.FC = () => {
   const calcQueueRef = useRef<string[]>([]);
   const calcWorkerRunningRef = useRef(false);
   const lastCalcLobbyIdRef = useRef<string | null>(null);
+  const [activeCoopSession, setActiveCoopSession] = useState<GameSessionRecord | null>(null);
+  const activeCoopSessionRef = useRef<GameSessionRecord | null>(null);
+  activeCoopSessionRef.current = activeCoopSession;
+  const battleSceneRef = useRef<CombatScene | null>(null);
+  const phaseRef = useRef<AppPhase>(phase);
+  phaseRef.current = phase;
+  const profileRef = useRef<UserProfile | null>(profile);
+  profileRef.current = profile;
+  const startedCoopIdsRef = useRef<Set<string>>(new Set());
+  const coopOutcomeSentRef = useRef<Set<string>>(new Set());
+  const heartSeqRef = useRef<number>(0);
   const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(new Set());
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [tipIndex, setTipIndex] = useState(0);
@@ -285,6 +304,150 @@ export const App: React.FC = () => {
     });
   }, [lobby]);
 
+  const buildCoopBattleConfig = useCallback(
+    (sess: GameSessionRecord, userId: string, streak: number): BattleConfig => {
+      const diff = buildDifficultyProfile(sess.result_value, sess.operator, streak);
+      return {
+        expression: sess.expression,
+        formattedResult: sess.formatted_result,
+        resultValue: sess.result_value,
+        operator: sess.operator,
+        difficulty: {
+          ...diff,
+          durationMs: sess.duration_ms,
+        },
+        maxHp: sess.participants?.[0]?.max_hp ?? 20,
+        streakAtStart: streak,
+        seed: sess.seed,
+        coopSessionId: sess.id,
+        startAtMs: new Date(sess.start_at).getTime(),
+        participants: sess.participants,
+        localUserId: userId,
+      };
+    },
+    []
+  );
+
+  const applyFinalCoopSessionState = useCallback((sess: GameSessionRecord) => {
+    setActiveCoopSession(sess);
+    if (phaseRef.current === 'combat' || phaseRef.current === 'fracturing') {
+      if (battleSceneRef.current) {
+        battleSceneRef.current.forceTeamOutcome(
+          sess.status === 'won',
+          sess.reward_points,
+          sess.all_survived,
+          sess.bonus_points
+        );
+      } else {
+        const localUid = profileRef.current?.id;
+        const localP = sess.participants.find((p) => p.user_id === localUid);
+        const diff = buildDifficultyProfile(
+          sess.result_value,
+          sess.operator,
+          profileRef.current?.current_streak ?? 0
+        );
+        setOutcome({
+          won: sess.status === 'won',
+          expression: sess.expression,
+          formattedResult: sess.formatted_result,
+          resultValue: sess.result_value,
+          operator: sess.operator,
+          difficultyLevel: sess.difficulty_level,
+          rankTitle: diff.rankTitle,
+          survivalMs: sess.duration_ms,
+          hpRemaining: localP?.hp ?? 0,
+          maxHp: localP?.max_hp ?? 20,
+          attacksDodged: 0,
+          rewardPoints: sess.reward_points,
+          allSurvived: sess.all_survived,
+          bonusPoints: sess.bonus_points,
+          coopParticipants: sess.participants,
+        });
+        setPhase('outcome');
+      }
+    } else if (phaseRef.current === 'outcome') {
+      setOutcome((prev) =>
+        prev
+          ? {
+              ...prev,
+              won: sess.status === 'won',
+              rewardPoints: sess.reward_points,
+              allSurvived: sess.all_survived,
+              bonusPoints: sess.bonus_points,
+              coopParticipants: sess.participants,
+            }
+          : prev
+      );
+    }
+
+    if (profileRef.current?.id) {
+      void fetchUserProfile(profileRef.current.id).then((fresh) => {
+        if (fresh) setProfile(fresh);
+      });
+    }
+  }, []);
+
+  const syncIncomingCoopSession = useCallback(
+    (sess: GameSessionRecord) => {
+      if (!sess) return;
+
+      if (sess.status === 'won' || sess.status === 'lost') {
+        applyFinalCoopSessionState(sess);
+        return;
+      }
+
+      if (sess.status !== 'fracturing' && sess.status !== 'active') return;
+      setActiveCoopSession(sess);
+
+      const currentProfile = profileRef.current;
+      if (!currentProfile) return;
+
+      if (startedCoopIdsRef.current.has(sess.id)) {
+        battleSceneRef.current?.syncCoopParticipants(sess.participants);
+        return;
+      }
+
+      const currentPhase = phaseRef.current;
+      if (currentPhase !== 'calculator' && currentPhase !== 'intro') return;
+
+      startedCoopIdsRef.current.add(sess.id);
+      const nextConfig = buildCoopBattleConfig(
+        sess,
+        currentProfile.id,
+        currentProfile.current_streak
+      );
+      setBattleConfig(nextConfig);
+      setRawExpr(sess.expression);
+      setOutcome(null);
+
+      const startAtMs = new Date(sess.start_at).getTime();
+      const shouldSkipFracture =
+        sess.status === 'active' ||
+        currentPhase === 'intro' ||
+        Date.now() >= startAtMs - 250;
+
+      if (shouldSkipFracture) {
+        soundEngine.unlock();
+        soundEngine.setMusic('combat', nextConfig.difficulty.level);
+        setPhase('combat');
+        if (sess.status === 'fracturing') {
+          void markCoopSessionActive(sess.id);
+        }
+      } else {
+        setPhase('fracturing');
+      }
+    },
+    [applyFinalCoopSessionState, buildCoopBattleConfig]
+  );
+
+  // Synchronize active co-op battle from lobby snapshot (e.g. page reload / reconnection recovery)
+  useEffect(() => {
+    const activeSess = lobby?.active_session;
+    if (!activeSess || !profile) return;
+    if (phase === 'intro' && introReturnPhase) return;
+    syncIncomingCoopSession(activeSess);
+  }, [lobby?.active_session, profile, phase, introReturnPhase, syncIncomingCoopSession]);
+
   // Real-time global presence + friendships + notifications + membership changes
   useEffect(() => {
     if (!supabase || !session?.user || !profile?.username) {
@@ -389,6 +552,54 @@ export const App: React.FC = () => {
           }, 110);
         }
       })
+      .on('broadcast', { event: 'session_started' }, ({ payload }) => {
+        const sess = (payload as { session?: GameSessionRecord } | undefined)?.session;
+        if (sess) {
+          syncIncomingCoopSession(sess);
+        }
+      })
+      .on('broadcast', { event: 'session_outcome' }, ({ payload }) => {
+        const sess = (payload as { session?: GameSessionRecord } | undefined)?.session;
+        if (sess && activeCoopSessionRef.current?.id === sess.id) {
+          applyFinalCoopSessionState(sess);
+        }
+      })
+      .on('broadcast', { event: 'heart_pos' }, ({ payload }) => {
+        const snap = payload as CoopHeartSnapshot | undefined;
+        if (!snap || snap.userId === session.user.id) return;
+        const curSess = activeCoopSessionRef.current;
+        if (!curSess || curSess.id !== snap.sessionId) return;
+
+        battleSceneRef.current?.applyRemoteHeartPosition(
+          snap.userId,
+          snap.x,
+          snap.y,
+          snap.hp,
+          snap.alive
+        );
+
+        const targetP = curSess.participants.find((p) => p.user_id === snap.userId);
+        if (targetP && (targetP.hp !== snap.hp || targetP.alive !== snap.alive)) {
+          setActiveCoopSession((prev) => {
+            if (!prev || prev.id !== snap.sessionId) return prev;
+            return {
+              ...prev,
+              participants: prev.participants.map((p) =>
+                p.user_id === snap.userId ? { ...p, hp: snap.hp, alive: snap.alive } : p
+              ),
+            };
+          });
+        }
+      })
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'game_sessions', filter: `lobby_id=eq.${activeLobbyId}` },
+        (payload) => {
+          const row = payload.new as GameSessionRecord | undefined;
+          if (!row?.id) return;
+          syncIncomingCoopSession(row);
+        }
+      )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'lobby_rooms', filter: `id=eq.${activeLobbyId}` },
@@ -428,7 +639,7 @@ export const App: React.FC = () => {
       window.clearInterval(hbTimer);
       void supabase?.removeChannel(channel);
     };
-  }, [activeLobbyId, session?.user, refreshLobby]);
+  }, [activeLobbyId, session?.user, refreshLobby, syncIncomingCoopSession, applyFinalCoopSessionState]);
 
   // Shared calculator turn-lock clock + auto-release on inactivity expiry
   useEffect(() => {
@@ -478,32 +689,47 @@ export const App: React.FC = () => {
   ]);
 
   // Leader disconnect detection & automatic leadership transfer after 12s grace window
-  useEffect(() => {
-    if (!lobby || !session?.user || !lobbyPresenceReady) return;
-    const isLeader = lobby.room.leader_id === session.user.id;
-    if (isLeader) return;
+  const lobbyLeaderId = lobby?.room.leader_id ?? null;
+  const lobbyLeaderDisconnectedAt = lobby?.room.leader_disconnected_at ?? null;
+  const lobbyLeaderOnline = lobbyLeaderId ? lobbyOnlineIds.has(lobbyLeaderId) : true;
 
-    const leaderOnline = lobbyOnlineIds.has(lobby.room.leader_id);
-    if (!leaderOnline && !lobby.room.leader_disconnected_at) {
-      const detectTimer = window.setTimeout(() => {
-        void reportLeaderDisconnect(lobby.room.id).then((reported) => {
+  useEffect(() => {
+    if (!activeLobbyId || !lobbyLeaderId || !session?.user || !lobbyPresenceReady) return;
+    if (lobbyLeaderId === session.user.id) return;
+
+    if (!lobbyLeaderOnline && !lobbyLeaderDisconnectedAt) {
+      const checkDisconnect = () => {
+        void reportLeaderDisconnect(activeLobbyId).then((reported) => {
           if (reported) void refreshLobby();
         });
-      }, 4500);
-      return () => window.clearTimeout(detectTimer);
+      };
+      const initialTimer = window.setTimeout(checkDisconnect, 3500);
+      const retryInterval = window.setInterval(checkDisconnect, 2500);
+      return () => {
+        window.clearTimeout(initialTimer);
+        window.clearInterval(retryInterval);
+      };
     }
 
-    if (lobby.room.leader_disconnected_at) {
-      const targetAt = new Date(lobby.room.leader_disconnected_at).getTime() + 12500;
+    if (lobbyLeaderDisconnectedAt) {
+      const targetAt = new Date(lobbyLeaderDisconnectedAt).getTime() + 12500;
       const waitMs = Math.max(250, targetAt - Date.now());
       const claimTimer = window.setTimeout(() => {
-        void claimLeadershipAfterGrace(lobby.room.id).then((claimed) => {
+        void claimLeadershipAfterGrace(activeLobbyId).then((claimed) => {
           if (claimed) void refreshLobby();
         });
       }, waitMs);
       return () => window.clearTimeout(claimTimer);
     }
-  }, [lobby, session?.user, lobbyPresenceReady, lobbyOnlineIds, refreshLobby]);
+  }, [
+    activeLobbyId,
+    lobbyLeaderId,
+    lobbyLeaderDisconnectedAt,
+    lobbyLeaderOnline,
+    session?.user,
+    lobbyPresenceReady,
+    refreshLobby,
+  ]);
 
   const handleIntroComplete = useCallback(() => {
     if (introReturnPhase) {
@@ -533,6 +759,9 @@ export const App: React.FC = () => {
     setFriendships([]);
     setNotifications([]);
     setLobby(null);
+    setActiveCoopSession(null);
+    startedCoopIdsRef.current.clear();
+    coopOutcomeSentRef.current.clear();
     setFriendsModalOpen(false);
     setNotificationsOpen(false);
     setInviteModalOpen(false);
@@ -676,24 +905,37 @@ export const App: React.FC = () => {
           }
 
           soundEngine.playEqualsResult();
-          const res = await submitLobbyCalcInput(
-            lobby.room.id,
-            '=',
-            current.expression || '0',
-            evalRes.formatted
+          const diffProfile = buildDifficultyProfile(
+            evalRes.value,
+            evalRes.primaryOperator,
+            profile.current_streak
           );
 
-          if (!res.ok) {
+          const startRes = await startCoopBattle({
+            lobbyId: lobby.room.id,
+            expression: evalRes.normalizedExpression,
+            formattedResult: evalRes.formatted,
+            resultValue: evalRes.value,
+            operator: evalRes.primaryOperator,
+            difficultyLevel: diffProfile.level,
+            durationMs: diffProfile.durationMs,
+            maxHp: 20,
+          });
+
+          if (!startRes.ok || !startRes.session) {
             soundEngine.playErrorBeep();
-            setSharedCalcError(res.message ?? 'No se pudo iniciar la operación.');
+            const errMsg = startRes.message ?? 'No se pudo iniciar la batalla cooperativa.';
+            setSharedCalcError(errMsg);
+            showNotice(errMsg);
             calcQueueRef.current = [];
+            void refreshLobby();
             break;
           }
 
           const nextState: SharedCalcState = {
-            seq: res.seq ?? current.seq + 1,
-            expression: res.expression ?? (current.expression || '0'),
-            resultPreview: res.result_preview ?? evalRes.formatted,
+            seq: current.seq + 1,
+            expression: startRes.session.expression,
+            resultPreview: startRes.session.formatted_result,
             editorId: null,
             editorUsername: null,
             lockExpiresAt: null,
@@ -706,8 +948,14 @@ export const App: React.FC = () => {
             event: 'calc_state',
             payload: nextState,
           });
-          showNotice(`Resultado sincronizado: ${evalRes.formatted}`);
-          continue;
+          void lobbyChannelRef.current?.send({
+            type: 'broadcast',
+            event: 'session_started',
+            payload: { session: startRes.session },
+          });
+          syncIncomingCoopSession(startRes.session);
+          calcQueueRef.current = [];
+          break;
         }
 
         const next = applyCalculatorKey(current.expression, current.resultPreview, key);
@@ -746,7 +994,7 @@ export const App: React.FC = () => {
     } finally {
       calcWorkerRunningRef.current = false;
     }
-  }, [lobby, profile, showNotice, refreshLobby]);
+  }, [lobby, profile, showNotice, refreshLobby, syncIncomingCoopSession]);
 
   const handleSharedCalcKeyPress = useCallback(
     (key: string) => {
@@ -783,13 +1031,150 @@ export const App: React.FC = () => {
   }, []);
 
   const handleFractureReady = useCallback(() => {
+    const coopSess = activeCoopSessionRef.current;
+    if (coopSess && coopSess.status === 'fracturing') {
+      void markCoopSessionActive(coopSess.id);
+    }
     setPhase('combat');
   }, []);
+
+  const handleCoopHeartMove = useCallback(
+    (x: number, y: number, hp: number, alive: boolean) => {
+      const sess = activeCoopSessionRef.current;
+      const uid = profileRef.current?.id;
+      if (!sess || !uid || !lobbyChannelRef.current) return;
+
+      const snap: CoopHeartSnapshot = {
+        sessionId: sess.id,
+        userId: uid,
+        x,
+        y,
+        hp,
+        alive,
+        seq: ++heartSeqRef.current,
+      };
+      void lobbyChannelRef.current.send({
+        type: 'broadcast',
+        event: 'heart_pos',
+        payload: snap,
+      });
+    },
+    []
+  );
+
+  const handleCoopStateChange = useCallback(
+    async (hp: number, alive: boolean, survivalMs: number) => {
+      const sess = activeCoopSessionRef.current;
+      const uid = profileRef.current?.id;
+      if (!sess || !uid) return;
+
+      setActiveCoopSession((prev) => {
+        if (!prev || prev.id !== sess.id) return prev;
+        return {
+          ...prev,
+          participants: prev.participants.map((p) =>
+            p.user_id === uid ? { ...p, hp, alive } : p
+          ),
+        };
+      });
+
+      const res = await reportCoopPlayerState(sess.id, hp, alive, survivalMs);
+      if (res.ok && res.session) {
+        setActiveCoopSession(res.session);
+        if (res.team_lost || res.session.status === 'lost') {
+          void lobbyChannelRef.current?.send({
+            type: 'broadcast',
+            event: 'session_outcome',
+            payload: { session: res.session },
+          });
+          applyFinalCoopSessionState(res.session);
+        }
+      }
+    },
+    [applyFinalCoopSessionState]
+  );
 
   const handleBattleComplete = useCallback(
     async (result: BattleResult) => {
       setOutcome(result);
       setPhase('outcome');
+
+      if (battleConfig?.coopSessionId) {
+        const coopId = battleConfig.coopSessionId;
+        if (!coopOutcomeSentRef.current.has(coopId)) {
+          coopOutcomeSentRef.current.add(coopId);
+
+          if (result.won) {
+            let syncRes = await completeCoopBattle(
+              coopId,
+              result.attacksDodged,
+              result.hpRemaining
+            );
+            if (!syncRes.ok && syncRes.code === 'TOO_EARLY') {
+              await new Promise((r) => window.setTimeout(r, 650));
+              syncRes = await completeCoopBattle(
+                coopId,
+                result.attacksDodged,
+                result.hpRemaining
+              );
+            }
+
+            if (syncRes.ok && syncRes.session) {
+              setActiveCoopSession(syncRes.session);
+              if (syncRes.profile) {
+                setProfile(syncRes.profile);
+              }
+              setOutcome((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      won: syncRes.session!.status === 'won',
+                      rewardPoints: syncRes.session!.reward_points,
+                      allSurvived: syncRes.session!.all_survived,
+                      bonusPoints: syncRes.session!.bonus_points,
+                      coopParticipants: syncRes.session!.participants,
+                    }
+                  : prev
+              );
+              void lobbyChannelRef.current?.send({
+                type: 'broadcast',
+                event: 'session_outcome',
+                payload: { session: syncRes.session },
+              });
+            }
+          } else {
+            const reportRes = await reportCoopPlayerState(
+              coopId,
+              0,
+              false,
+              result.survivalMs
+            );
+            if (reportRes.ok && reportRes.session) {
+              setActiveCoopSession(reportRes.session);
+              setOutcome((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      rewardPoints: reportRes.session!.reward_points,
+                      allSurvived: false,
+                      bonusPoints: 0,
+                      coopParticipants: reportRes.session!.participants,
+                    }
+                  : prev
+              );
+            }
+            if (session?.user?.id) {
+              window.setTimeout(() => {
+                void fetchUserProfile(session.user.id).then((fresh) => {
+                  if (fresh) setProfile(fresh);
+                });
+              }, 250);
+            }
+          }
+          void refreshLobby();
+        }
+        return;
+      }
 
       if (session?.user) {
         const synced = await recordBattleOnServer({
@@ -813,11 +1198,11 @@ export const App: React.FC = () => {
         }
       }
     },
-    [session]
+    [session, battleConfig?.coopSessionId, refreshLobby]
   );
 
   const handleRetryBattle = useCallback(() => {
-    if (!battleConfig) return;
+    if (!battleConfig || battleConfig.coopSessionId) return;
     setOutcome(null);
     const updatedConfig: BattleConfig = {
       ...battleConfig,
@@ -833,10 +1218,14 @@ export const App: React.FC = () => {
     window.setTimeout(() => {
       setOutcome(null);
       setBattleConfig(null);
+      setActiveCoopSession(null);
       setTipIndex((i) => (i + 1) % TACTICAL_TIPS.length);
       setPhase('calculator');
+      if (lobby) {
+        void refreshLobby();
+      }
     }, settings.visual.reduceMotion ? 80 : 580);
-  }, [settings.visual.reduceMotion]);
+  }, [settings.visual.reduceMotion, lobby, refreshLobby]);
 
   const handleReplayIntro = useCallback((from: 'auth' | 'calculator') => {
     setIntroReturnPhase(from);
@@ -1031,6 +1420,17 @@ export const App: React.FC = () => {
                     rawExpression={rawExpr}
                     settings={settings}
                     outcome={outcome}
+                    localUserId={profile.id}
+                    coopParticipants={
+                      activeCoopSession?.id === battleConfig.coopSessionId
+                        ? activeCoopSession?.participants
+                        : battleConfig.participants
+                    }
+                    onRegisterScene={(scene) => {
+                      battleSceneRef.current = scene;
+                    }}
+                    onCoopHeartMove={handleCoopHeartMove}
+                    onCoopStateChange={handleCoopStateChange}
                     onFractureReady={handleFractureReady}
                     onBattleComplete={handleBattleComplete}
                     onRetry={handleRetryBattle}

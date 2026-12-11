@@ -2,13 +2,14 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import Phaser from 'phaser';
 import { CombatScene, type TouchInputVector } from '../game/CombatScene';
 import { CalculatorChassis } from './CalculatorDevice';
-import { PixelHeartIcon } from './PixelIcons';
+import { CoopHeartIcon, PixelCrownIcon, PixelHeartIcon } from './PixelIcons';
 import { soundEngine } from '../audio/soundEngine';
 import type {
   AppPhase,
   BattleConfig,
   BattleResult,
   BattleTelemetry,
+  GameSessionParticipant,
   GameSettings,
 } from '../types/game';
 
@@ -18,6 +19,11 @@ interface BattleStageProps {
   rawExpression: string;
   settings: GameSettings;
   outcome: BattleResult | null;
+  localUserId?: string;
+  coopParticipants?: GameSessionParticipant[];
+  onRegisterScene?: (scene: CombatScene | null) => void;
+  onCoopHeartMove?: (x: number, y: number, hp: number, alive: boolean) => void;
+  onCoopStateChange?: (hp: number, alive: boolean, survivalMs: number) => void;
   onFractureReady: () => void;
   onBattleComplete: (result: BattleResult) => void;
   onRetry: () => void;
@@ -73,6 +79,11 @@ export const BattleStage: React.FC<BattleStageProps> = ({
   rawExpression,
   settings,
   outcome,
+  localUserId,
+  coopParticipants,
+  onRegisterScene,
+  onCoopHeartMove,
+  onCoopStateChange,
   onFractureReady,
   onBattleComplete,
   onRetry,
@@ -184,12 +195,15 @@ export const BattleStage: React.FC<BattleStageProps> = ({
       reduceMotion: settings.visual.reduceMotion,
       getTouchVector: () => touchVectorRef.current,
       onTelemetry: (t) => setTelemetry(t),
+      onCoopHeartMove,
+      onCoopStateChange,
       onBattleComplete: (res) => {
         soundEngine.setMusic('ambient');
         onBattleComplete(res);
       },
     });
     sceneRef.current = scene;
+    onRegisterScene?.(scene);
 
     const game = new Phaser.Game({
       type: Phaser.AUTO,
@@ -214,6 +228,7 @@ export const BattleStage: React.FC<BattleStageProps> = ({
     gameRef.current = game;
 
     return () => {
+      onRegisterScene?.(null);
       game.destroy(true);
       gameRef.current = null;
       sceneRef.current = null;
@@ -221,6 +236,13 @@ export const BattleStage: React.FC<BattleStageProps> = ({
     // Intentionally recreate Phaser scene only on new combat start / retry
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, config]);
+
+  // Keep CombatScene synchronized with updated remote teammates' states
+  useEffect(() => {
+    if (coopParticipants && sceneRef.current) {
+      sceneRef.current.syncCoopParticipants(coopParticipants);
+    }
+  }, [coopParticipants]);
 
   // Live-update settings inside active CombatScene
   useEffect(() => {
@@ -280,6 +302,13 @@ export const BattleStage: React.FC<BattleStageProps> = ({
   const isReforming = phase === 'reforming';
   const isFirstFracture = phase === 'fracturing' && fractureStep === 'first_fracture';
   const isSeparatingNow = phase === 'fracturing' && fractureStep === 'separating';
+
+  const isCoop = Boolean(config.coopSessionId && coopParticipants && coopParticipants.length > 0);
+  const localParticipant = isCoop
+    ? coopParticipants?.find((p) => p.user_id === localUserId) ?? null
+    : null;
+  const isLocalSpectator =
+    isCoop && phase === 'combat' && (telemetry.hp <= 0 || localParticipant?.alive === false);
 
   const hpPct = Math.max(0, Math.min(100, (telemetry.hp / telemetry.maxHp) * 100));
   const timeLeftSec = Math.max(
@@ -489,6 +518,71 @@ export const BattleStage: React.FC<BattleStageProps> = ({
               </div>
             </div>
 
+            {/* Co-op Party HUD Strip (Leader always first with Crimson Heart + Crown) */}
+            {isCoop && coopParticipants && (
+              <div
+                data-testid="coop-party-hud"
+                className="w-full grid grid-cols-2 sm:grid-cols-4 gap-1.5 mb-2"
+              >
+                {coopParticipants.map((member) => {
+                  const isSelf = member.user_id === localUserId;
+                  const liveHp = isSelf ? Math.min(member.hp, telemetry.hp) : member.hp;
+                  const isAlive = isSelf ? liveHp > 0 && member.alive : member.alive;
+                  const memberPct = Math.max(0, Math.min(100, (liveHp / member.max_hp) * 100));
+
+                  return (
+                    <div
+                      key={member.user_id}
+                      data-testid="coop-hud-member"
+                      className={`px-2 py-1.5 border bg-[#0b0b0e] flex flex-col gap-1 ${
+                        isSelf ? 'border-[#5c5c68]' : 'border-[#25252d]'
+                      } ${!isAlive ? 'opacity-65' : ''}`}
+                    >
+                      <div className="flex items-center justify-between gap-1 min-w-0">
+                        <div className="flex items-center gap-1 min-w-0">
+                          <CoopHeartIcon
+                            slotIndex={member.is_leader ? 0 : Math.max(1, member.slot_index)}
+                            alive={isAlive}
+                            size={11}
+                          />
+                          {member.is_leader && (
+                            <span title="Líder de sala" data-testid="coop-hud-crown">
+                              <PixelCrownIcon size={10} />
+                            </span>
+                          )}
+                          <span className="font-mono-rpg text-[10px] text-[#f4f4f2] truncate">
+                            {member.username}
+                          </span>
+                        </div>
+                        {!isAlive && (
+                          <span
+                            data-testid="coop-spectator-badge"
+                            className="font-display text-[8px] px-1 border border-[#4a4a55] text-[#9a9aa2] shrink-0"
+                          >
+                            ESP
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <div className="flex-1 h-1.5 bg-[#150c0e] border border-[#321a1e]">
+                          <div
+                            className={`h-full transition-all duration-150 ${
+                              member.is_leader ? 'bg-[#c82832]' : 'bg-[#d4d4dc]'
+                            }`}
+                            style={{ width: `${memberPct}%` }}
+                          />
+                        </div>
+                        <span className="font-mono-rpg text-[9px] text-[#9a9aa2] tabular-nums shrink-0">
+                          {liveHp}/{member.max_hp}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
             {/* Monochrome Survival Progress Bar */}
             <div className="w-full h-1 bg-[#141418] border border-[#282830] mb-2">
               <div
@@ -501,28 +595,48 @@ export const BattleStage: React.FC<BattleStageProps> = ({
             <div className="relative w-full aspect-[500/430] max-h-[62dvh] bg-[#050506] overflow-hidden">
               <div ref={phaserHostRef} className="w-full h-full" />
 
+              {isLocalSpectator && (
+                <div
+                  data-testid="spectator-banner"
+                  className="pointer-events-none absolute top-2.5 left-1/2 -translate-x-1/2 z-20 px-3 py-1 bg-[#0a0a0c]/92 border border-[#5a5a66] text-center whitespace-nowrap"
+                >
+                  <span className="font-display text-[10px] tracking-[0.14em] text-[#f4f4f2]">
+                    MODO ESPECTADOR · ESPERANDO AL EQUIPO
+                  </span>
+                </div>
+              )}
+
               {/* Victory / Defeat Overlay inside Arena */}
               {phase === 'outcome' && outcome && (
-                <div className="absolute inset-0 z-30 bg-[#050506]/94 flex flex-col items-center justify-center p-5 text-center animate-panel-enter">
+                <div
+                  data-testid="battle-outcome-overlay"
+                  className="absolute inset-0 z-30 bg-[#050506]/94 flex flex-col items-center justify-center p-4 sm:p-5 text-center animate-panel-enter overflow-y-auto"
+                >
                   <div className="flex items-center gap-2.5 mb-2">
                     <PixelHeartIcon
                       size={20}
                       className={outcome.won ? 'animate-heart-beat' : 'opacity-45'}
                     />
                     <span className="font-display text-[11px] tracking-[0.22em] text-[#9a9aa2]">
-                      {outcome.won ? 'RESULTADO DOMINADO' : 'FRACTURA CRÍTICA'}
+                      {isCoop
+                        ? outcome.won
+                          ? 'ECUACIÓN SUPERADA EN EQUIPO'
+                          : 'EQUIPO FRACTURADO'
+                        : outcome.won
+                        ? 'RESULTADO DOMINADO'
+                        : 'FRACTURA CRÍTICA'}
                     </span>
                   </div>
 
                   <h2
-                    className={`font-pixel text-lg sm:text-2xl mb-4 ${
+                    className={`font-pixel text-lg sm:text-2xl mb-3.5 ${
                       outcome.won ? 'text-[#f4f4f2]' : 'text-[#c82832]'
                     }`}
                   >
                     {outcome.won ? 'VICTORIA' : 'DERROTA'}
                   </h2>
 
-                  <div className="w-full max-w-[340px] border border-[#32323a] bg-[#0d0d10] p-3.5 text-left space-y-2 text-xs font-mono-rpg mb-5">
+                  <div className="w-full max-w-[340px] border border-[#32323a] bg-[#0d0d10] p-3 text-left space-y-1.5 text-xs font-mono-rpg mb-4">
                     <div className="flex justify-between">
                       <span className="text-[#8e8e96]">Resultado:</span>
                       <span className="text-[#f4f4f2] font-semibold">{outcome.formattedResult}</span>
@@ -538,15 +652,38 @@ export const BattleStage: React.FC<BattleStageProps> = ({
                       </span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[#8e8e96]">Vida restante:</span>
+                      <span className="text-[#8e8e96]">Tu vida restante:</span>
                       <span className="text-[#f4f4f2] tabular-nums">
                         {outcome.hpRemaining} / {outcome.maxHp} HP
                       </span>
                     </div>
-                    <div className="flex justify-between">
-                      <span className="text-[#8e8e96]">Oleadas esquivadas:</span>
-                      <span className="text-[#f4f4f2] tabular-nums">{outcome.attacksDodged}</span>
-                    </div>
+                    {isCoop && outcome.coopParticipants && (
+                      <div className="pt-1.5 border-t border-[#222228] space-y-1">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-[#8e8e96]">Estado del equipo:</span>
+                          <span className="text-[#f4f4f2]">
+                            {outcome.allSurvived ? 'TODOS VIVOS' : 'CON BAJAS'}
+                          </span>
+                        </div>
+                        {outcome.coopParticipants.map((p) => (
+                          <div key={p.user_id} className="flex justify-between text-[11px]">
+                            <span className="text-[#c6c6ce] truncate max-w-[180px]">
+                              {p.is_leader ? '★ ' : ''}
+                              {p.username}
+                            </span>
+                            <span className={p.alive ? 'text-[#f4f4f2]' : 'text-[#8e8e96]'}>
+                              {p.alive ? `VIVO (${p.hp} HP)` : 'CAÍDO'}
+                            </span>
+                          </div>
+                        ))}
+                        {(outcome.bonusPoints ?? 0) > 0 && (
+                          <div className="flex justify-between text-[11px] text-[#f4f4f2]">
+                            <span>Bonus equipo completo:</span>
+                            <span>+{outcome.bonusPoints} PTS</span>
+                          </div>
+                        )}
+                      </div>
+                    )}
                     <div className="pt-1.5 border-t border-[#222228] flex justify-between font-semibold">
                       <span className="text-[#9a9aa2]">Recompensa:</span>
                       <span className="text-[#ffffff] tabular-nums">+{outcome.rewardPoints} PTS</span>
@@ -554,7 +691,7 @@ export const BattleStage: React.FC<BattleStageProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center justify-center gap-3 w-full max-w-[340px]">
-                    {!outcome.won && (
+                    {!isCoop && !outcome.won && (
                       <button
                         type="button"
                         onClick={() => {
@@ -572,11 +709,12 @@ export const BattleStage: React.FC<BattleStageProps> = ({
                         soundEngine.playReform();
                         onReturnToCalculator();
                       }}
+                      data-testid="outcome-return-btn"
                       className={`rpg-btn flex-1 text-xs py-2.5 ${
-                        outcome.won ? 'rpg-btn--primary' : ''
+                        outcome.won || isCoop ? 'rpg-btn--primary' : ''
                       }`}
                     >
-                      VOLVER A CALCULADORA
+                      {isCoop ? 'VOLVER A LA SALA' : 'VOLVER A CALCULADORA'}
                     </button>
                   </div>
                 </div>
