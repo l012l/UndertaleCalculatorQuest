@@ -1,8 +1,8 @@
 import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import {
+  applyCalculatorKey,
   evaluateExpression,
   toDisplayExpression,
-  toggleSignInExpression,
 } from '../calculator/mathEngine';
 import { buildDifficultyProfile } from '../game/difficulty';
 import { soundEngine } from '../audio/soundEngine';
@@ -15,6 +15,7 @@ interface CalculatorChassisProps {
   difficultyLabel: string | null;
   isHighMagnitude?: boolean;
   interactive: boolean;
+  editKeysDisabled?: boolean;
   activeKey: string | null;
   distorting?: boolean;
   resultAnimated?: boolean;
@@ -61,6 +62,7 @@ export const CalculatorChassis: React.FC<CalculatorChassisProps> = ({
   difficultyLabel,
   isHighMagnitude = false,
   interactive,
+  editKeysDisabled = false,
   activeKey,
   distorting = false,
   resultAnimated = false,
@@ -150,6 +152,7 @@ export const CalculatorChassis: React.FC<CalculatorChassisProps> = ({
       <div className="grid grid-cols-4 gap-2 sm:gap-2.5">
         {KEY_ROWS.flat().map((btn) => {
           const isPressed = activeKey === btn.id;
+          const btnDisabled = !interactive || (editKeysDisabled && btn.id !== '=');
 
           const baseStyle =
             btn.kind === 'eq'
@@ -164,11 +167,11 @@ export const CalculatorChassis: React.FC<CalculatorChassisProps> = ({
             <button
               key={btn.id}
               type="button"
-              disabled={!interactive}
-              onClick={() => interactive && onButtonPress(btn.id)}
+              disabled={btnDisabled}
+              onClick={() => !btnDisabled && onButtonPress(btn.id)}
               data-calc-key={btn.id}
               aria-label={btn.id === '=' ? 'Igual, iniciar combate' : btn.label}
-              className={`group relative h-12 sm:h-[52px] font-mono-rpg text-base sm:text-lg font-medium border transition-all duration-100 cursor-pointer disabled:opacity-80 disabled:cursor-default ${baseStyle} ${
+              className={`group relative h-12 sm:h-[52px] font-mono-rpg text-base sm:text-lg font-medium border transition-all duration-100 cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed ${baseStyle} ${
                 isPressed
                   ? 'translate-y-[2px] brightness-125 border-[#ffffff] shadow-[inset_0_2px_5px_rgba(0,0,0,0.75)]'
                   : 'shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_3px_0_#060608] hover:-translate-y-[1px] active:translate-y-[2px] active:shadow-[inset_0_2px_5px_rgba(0,0,0,0.75)]'
@@ -190,11 +193,23 @@ export const CalculatorChassis: React.FC<CalculatorChassisProps> = ({
   );
 };
 
+export interface SharedCalculatorModeProps {
+  editorUsername: string | null;
+  isOwnTurn: boolean;
+  lockedByOther: boolean;
+  isLeader: boolean;
+  externalError: string | null;
+  activeKeyOverride: string | null;
+  onKeyPress: (key: string) => void;
+  onReleaseTurn: () => void;
+}
+
 interface CalculatorControllerProps {
   winStreak: number;
   disabled: boolean;
   externalExpression?: string;
   externalResult?: string | null;
+  sharedMode?: SharedCalculatorModeProps;
   onTriggerFracture: (config: BattleConfig, rawExpression: string) => void;
 }
 
@@ -203,21 +218,29 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
   disabled,
   externalExpression,
   externalResult,
+  sharedMode,
   onTriggerFracture,
 }) => {
-  const [expression, setExpression] = useState(externalExpression ?? '');
-  const [resultPreview, setResultPreview] = useState<string | null>(externalResult ?? null);
-  const [errorText, setErrorText] = useState<string | null>(null);
-  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [localExpression, setLocalExpression] = useState(externalExpression ?? '');
+  const [localResultPreview, setLocalResultPreview] = useState<string | null>(
+    externalResult ?? null
+  );
+  const [localErrorText, setLocalErrorText] = useState<string | null>(null);
+  const [localActiveKey, setLocalActiveKey] = useState<string | null>(null);
+
+  const expression = sharedMode ? (externalExpression ?? '') : localExpression;
+  const resultPreview = sharedMode ? (externalResult ?? null) : localResultPreview;
+  const errorText = sharedMode ? sharedMode.externalError : localErrorText;
+  const activeKey = sharedMode?.activeKeyOverride ?? localActiveKey;
 
   useEffect(() => {
-    if (externalExpression !== undefined) {
-      setExpression(externalExpression);
+    if (!sharedMode && externalExpression !== undefined) {
+      setLocalExpression(externalExpression);
     }
-    if (externalResult !== undefined) {
-      setResultPreview(externalResult);
+    if (!sharedMode && externalResult !== undefined) {
+      setLocalResultPreview(externalResult);
     }
-  }, [externalExpression, externalResult]);
+  }, [sharedMode, externalExpression, externalResult]);
 
   const liveDifficultyInfo = useMemo(() => {
     if (!expression.trim()) return null;
@@ -231,9 +254,9 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
   }, [expression, winStreak]);
 
   const flashKey = (keyId: string) => {
-    setActiveKey(keyId);
+    setLocalActiveKey(keyId);
     window.setTimeout(() => {
-      setActiveKey((prev) => (prev === keyId ? null : prev));
+      setLocalActiveKey((prev) => (prev === keyId ? null : prev));
     }, 110);
   };
 
@@ -241,40 +264,29 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
     (key: string) => {
       if (disabled) return;
       soundEngine.unlock();
+
+      if (sharedMode) {
+        if (key !== '=' && sharedMode.lockedByOther) {
+          soundEngine.playErrorBeep();
+          return;
+        }
+        sharedMode.onKeyPress(key);
+        return;
+      }
+
       flashKey(key);
-      setErrorText(null);
-
-      if (key === 'C') {
-        soundEngine.playKeyPress();
-        setExpression('');
-        setResultPreview(null);
-        return;
-      }
-
-      if (key === 'DEL') {
-        soundEngine.playKeyPress();
-        setResultPreview(null);
-        setExpression((prev) => prev.slice(0, -1));
-        return;
-      }
-
-      if (key === 'SIGN') {
-        soundEngine.playOperatorPress();
-        setResultPreview(null);
-        setExpression((prev) => toggleSignInExpression(prev));
-        return;
-      }
+      setLocalErrorText(null);
 
       if (key === '=') {
-        const res = evaluateExpression(expression || '0');
+        const res = evaluateExpression(localExpression || '0');
         if (!res.ok) {
           soundEngine.playErrorBeep();
-          setErrorText(res.message);
+          setLocalErrorText(res.message);
           return;
         }
 
         soundEngine.playEqualsResult();
-        setResultPreview(res.formatted);
+        setLocalResultPreview(res.formatted);
 
         const battleConfig = buildDifficultyProfile(res.value, res.primaryOperator, winStreak);
         const config: BattleConfig = {
@@ -286,7 +298,7 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
           maxHp: 20,
           streakAtStart: winStreak,
         };
-        onTriggerFracture(config, expression || '0');
+        onTriggerFracture(config, localExpression || '0');
         return;
       }
 
@@ -297,45 +309,11 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
         soundEngine.playKeyPress();
       }
 
-      setExpression((prev) => {
-        let base = prev;
-        if (resultPreview !== null) {
-          base = isOp ? resultPreview : '';
-          setResultPreview(null);
-        }
-
-        if (base.length >= 42) return base;
-
-        if (isOp) {
-          if (!base) {
-            return key === '-' ? '-' : `0${key}`;
-          }
-          const lastChar = base.slice(-1);
-          if (lastChar === '+' || lastChar === '-' || lastChar === '*' || lastChar === '/') {
-            if (key === '-' && lastChar !== '-') {
-              return `${base}-`;
-            }
-            return `${base.slice(0, -1)}${key}`;
-          }
-          return `${base}${key}`;
-        }
-
-        if (key === '.') {
-          const lastNum = base.split(/[+\-*/]/).pop() ?? '';
-          if (lastNum.includes('.')) return base;
-          if (!lastNum) return `${base}0.`;
-          return `${base}.`;
-        }
-
-        if (key === '%') {
-          if (!base || /[+\-*/.%]$/.test(base)) return base;
-          return `${base}%`;
-        }
-
-        return `${base}${key}`;
-      });
+      const next = applyCalculatorKey(localExpression, localResultPreview, key);
+      setLocalExpression(next.expression);
+      setLocalResultPreview(next.resultPreview);
     },
-    [disabled, expression, resultPreview, winStreak, onTriggerFracture]
+    [disabled, sharedMode, localExpression, localResultPreview, winStreak, onTriggerFracture]
   );
 
   useEffect(() => {
@@ -377,6 +355,44 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
 
   return (
     <div className="flex flex-col items-center">
+      {sharedMode && (
+        <div
+          data-testid="calc-turn-banner"
+          className="w-[314px] sm:w-[356px] mb-2.5 px-3 py-1.5 border border-[#2c2c34] bg-[#0a0a0c] flex items-center justify-between gap-2 text-[10px] font-mono-rpg"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`w-1.5 h-1.5 shrink-0 ${
+                sharedMode.editorUsername ? 'bg-[#f4f4f2] animate-pulse' : 'bg-[#5e5e66]'
+              }`}
+            />
+            <span className="truncate font-display tracking-wider text-[#f4f4f2]">
+              {sharedMode.editorUsername
+                ? `CALCULANDO: ${sharedMode.editorUsername}`
+                : 'TURNO LIBRE · EQUIPO'}
+            </span>
+          </div>
+
+          {sharedMode.isOwnTurn ? (
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playKeyPress();
+                sharedMode.onReleaseTurn();
+              }}
+              data-testid="calc-release-turn-btn"
+              className="px-2 py-0.5 border border-[#4a4a55] bg-[#141418] text-[9px] font-display text-[#f4f4f2] hover:border-[#f4f4f2] cursor-pointer shrink-0"
+            >
+              PASAR TURNO
+            </button>
+          ) : (
+            !sharedMode.isLeader && (
+              <span className="text-[9px] text-[#8e8e96] shrink-0">SOLO LÍDER =</span>
+            )
+          )}
+        </div>
+      )}
+
       <CalculatorChassis
         expression={expression}
         resultPreview={resultPreview}
@@ -384,12 +400,23 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
         difficultyLabel={liveDifficultyInfo?.label ?? null}
         isHighMagnitude={liveDifficultyInfo?.isHigh ?? false}
         interactive={!disabled}
+        editKeysDisabled={Boolean(sharedMode?.lockedByOther)}
         activeKey={activeKey}
         onButtonPress={handlePress}
       />
 
       <p className="mt-4 text-[11px] font-mono-rpg text-[#7c7c84] text-center max-w-xs tracking-wide">
-        Introduce una operación y pulsa <span className="text-[#f4f4f2] font-semibold">=</span> para abrir la grieta.
+        {sharedMode && !sharedMode.isLeader ? (
+          <>
+            Colabora con la operación.{' '}
+            <span className="text-[#f4f4f2]">El líder pulsa = para iniciar.</span>
+          </>
+        ) : (
+          <>
+            Introduce una operación y pulsa{' '}
+            <span className="text-[#f4f4f2] font-semibold">=</span> para abrir la grieta.
+          </>
+        )}
       </p>
     </div>
   );

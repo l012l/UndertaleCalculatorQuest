@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { evaluateExpression, toggleSignInExpression } from './mathEngine';
+import { applyCalculatorKey, evaluateExpression, toggleSignInExpression } from './mathEngine';
 
 describe('mathEngine', () => {
   it('respects operator precedence (* and / before + and -)', () => {
@@ -62,5 +62,20 @@ describe('mathEngine', () => {
     expect(toggleSignInExpression('12 + -5')).toBe('12 + 5');
     expect(toggleSignInExpression('42')).toBe('-42');
     expect(toggleSignInExpression('-42')).toBe('42');
+  });
+
+  it('applies calculator keys deterministically', () => {
+    let state: { expression: string; resultPreview: string | null } = {
+      expression: '',
+      resultPreview: null,
+    };
+    for (const k of ['1', '2', '5', '*', '2', '4']) {
+      state = applyCalculatorKey(state.expression, state.resultPreview, k);
+    }
+    expect(state.expression).toBe('125*24');
+    state = applyCalculatorKey(state.expression, '3000', '+');
+    expect(state.expression).toBe('3000+');
+    state = applyCalculatorKey(state.expression, null, 'C');
+    expect(state).toEqual({ expression: '', resultPreview: null });
   });
 });

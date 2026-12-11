@@ -1,6 +1,7 @@
-import React, { useEffect, useState, useCallback } from 'react';
-import type { Session } from '@supabase/supabase-js';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
+import type { RealtimeChannel, Session } from '@supabase/supabase-js';
 import { supabase } from './services/supabaseClient';
+import { applyCalculatorKey, evaluateExpression } from './calculator/mathEngine';
 import { signOutUser, updatePassword } from './services/authService';
 import {
   fetchUserProfile,
@@ -20,8 +21,10 @@ import {
   heartbeatLobby,
   inviteFriendToLobby,
   leaveLobby,
+  releaseLobbyCalcTurn,
   reportLeaderDisconnect,
   respondLobbyInvite,
+  submitLobbyCalcInput,
 } from './services/lobbyService';
 import { subscribeGlobalPresence } from './services/presenceService';
 import { soundEngine } from './audio/soundEngine';
@@ -47,6 +50,7 @@ import type {
   GameSettings,
   LobbySnapshot,
   PublicPlayerProfile,
+  SharedCalcState,
   UserProfile,
 } from './types/game';
 
@@ -89,6 +93,24 @@ export const App: React.FC = () => {
   const [lobby, setLobby] = useState<LobbySnapshot | null>(null);
   const [lobbyOnlineIds, setLobbyOnlineIds] = useState<Set<string>>(new Set());
   const [lobbyPresenceReady, setLobbyPresenceReady] = useState(false);
+  const [sharedCalc, setSharedCalc] = useState<SharedCalcState>({
+    seq: 0,
+    expression: '',
+    resultPreview: null,
+    editorId: null,
+    editorUsername: null,
+    lockExpiresAt: null,
+    lastKey: null,
+  });
+  const [sharedCalcError, setSharedCalcError] = useState<string | null>(null);
+  const [sharedActiveKey, setSharedActiveKey] = useState<string | null>(null);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const lobbyChannelRef = useRef<RealtimeChannel | null>(null);
+  const sharedCalcRef = useRef<SharedCalcState>(sharedCalc);
+  sharedCalcRef.current = sharedCalc;
+  const calcQueueRef = useRef<string[]>([]);
+  const calcWorkerRunningRef = useRef(false);
+  const lastCalcLobbyIdRef = useRef<string | null>(null);
   const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(new Set());
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [tipIndex, setTipIndex] = useState(0);
@@ -226,6 +248,43 @@ export const App: React.FC = () => {
     setLobby(snapshot);
   }, [session?.user]);
 
+  // Synchronize authoritative calculator state whenever lobby room row updates or room switches
+  useEffect(() => {
+    if (!lobby) {
+      lastCalcLobbyIdRef.current = null;
+      setSharedCalc({
+        seq: 0,
+        expression: '',
+        resultPreview: null,
+        editorId: null,
+        editorUsername: null,
+        lockExpiresAt: null,
+        lastKey: null,
+      });
+      setSharedCalcError(null);
+      return;
+    }
+
+    const r = lobby.room;
+    const editorName =
+      lobby.members.find((m) => m.user_id === r.calc_editor_id)?.player.username ?? null;
+    const switchedRoom = lastCalcLobbyIdRef.current !== r.id;
+    lastCalcLobbyIdRef.current = r.id;
+
+    setSharedCalc((prev) => {
+      if (!switchedRoom && r.calc_seq < prev.seq) return prev;
+      return {
+        seq: r.calc_seq,
+        expression: r.calc_expression,
+        resultPreview: r.calc_result_preview,
+        editorId: r.calc_editor_id,
+        editorUsername: editorName,
+        lockExpiresAt: r.calc_lock_expires_at,
+        lastKey: r.calc_last_key,
+      };
+    });
+  }, [lobby]);
+
   // Real-time global presence + friendships + notifications + membership changes
   useEffect(() => {
     if (!supabase || !session?.user || !profile?.username) {
@@ -296,10 +355,11 @@ export const App: React.FC = () => {
     };
   }, [session?.user, profile?.username, refreshFriendships, refreshNotifications, refreshLobby]);
 
-  // Private active lobby channel: Presence + DB changes + Heartbeat
+  // Private active lobby channel: Presence + Broadcast + DB changes + Heartbeat
   const activeLobbyId = lobby?.room.id ?? null;
   useEffect(() => {
     if (!supabase || !session?.user || !activeLobbyId) {
+      lobbyChannelRef.current = null;
       setLobbyOnlineIds(new Set());
       setLobbyPresenceReady(false);
       return;
@@ -307,14 +367,27 @@ export const App: React.FC = () => {
 
     setLobbyPresenceReady(false);
     const channel = supabase.channel(`lobby:${activeLobbyId}`, {
-      config: { presence: { key: session.user.id } },
+      config: { presence: { key: session.user.id }, broadcast: { self: false } },
     });
+    lobbyChannelRef.current = channel;
 
     channel
       .on('presence', { event: 'sync' }, () => {
         const state = channel.presenceState();
         setLobbyOnlineIds(new Set(Object.keys(state)));
         setLobbyPresenceReady(true);
+      })
+      .on('broadcast', { event: 'calc_state' }, ({ payload }) => {
+        const incoming = payload as SharedCalcState | undefined;
+        if (!incoming || typeof incoming.seq !== 'number') return;
+        setSharedCalcError(null);
+        setSharedCalc((prev) => (incoming.seq > prev.seq ? incoming : prev));
+        if (incoming.lastKey) {
+          setSharedActiveKey(incoming.lastKey);
+          window.setTimeout(() => {
+            setSharedActiveKey((cur) => (cur === incoming.lastKey ? null : cur));
+          }, 110);
+        }
       })
       .on(
         'postgres_changes',
@@ -351,10 +424,58 @@ export const App: React.FC = () => {
     }, 3000);
 
     return () => {
+      lobbyChannelRef.current = null;
       window.clearInterval(hbTimer);
       void supabase?.removeChannel(channel);
     };
   }, [activeLobbyId, session?.user, refreshLobby]);
+
+  // Shared calculator turn-lock clock + auto-release on inactivity expiry
+  useEffect(() => {
+    if (!sharedCalc.editorId || !sharedCalc.lockExpiresAt) return;
+    setNowTick(Date.now());
+    const interval = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 500);
+
+    let releaseTimer: number | undefined;
+    if (activeLobbyId && session?.user?.id === sharedCalc.editorId) {
+      const waitMs = Math.max(150, new Date(sharedCalc.lockExpiresAt).getTime() + 150 - Date.now());
+      releaseTimer = window.setTimeout(() => {
+        void releaseLobbyCalcTurn(activeLobbyId).then((res) => {
+          if (res.ok && typeof res.seq === 'number') {
+            const releasedState: SharedCalcState = {
+              seq: res.seq,
+              expression: res.expression ?? sharedCalc.expression,
+              resultPreview: res.result_preview ?? sharedCalc.resultPreview,
+              editorId: null,
+              editorUsername: null,
+              lockExpiresAt: null,
+              lastKey: null,
+            };
+            setSharedCalc((prev) => (releasedState.seq > prev.seq ? releasedState : prev));
+            void lobbyChannelRef.current?.send({
+              type: 'broadcast',
+              event: 'calc_state',
+              payload: releasedState,
+            });
+          }
+        });
+      }, waitMs);
+    }
+
+    return () => {
+      window.clearInterval(interval);
+      if (releaseTimer) window.clearTimeout(releaseTimer);
+    };
+  }, [
+    activeLobbyId,
+    session?.user?.id,
+    sharedCalc.editorId,
+    sharedCalc.lockExpiresAt,
+    sharedCalc.expression,
+    sharedCalc.resultPreview,
+  ]);
 
   // Leader disconnect detection & automatic leadership transfer after 12s grace window
   useEffect(() => {
@@ -497,6 +618,162 @@ export const App: React.FC = () => {
       showNotice('Has abandonado la sala privada.');
     }
   }, [showNotice]);
+
+  const handleReleaseSharedTurn = useCallback(async () => {
+    if (!lobby) return;
+    calcQueueRef.current = [];
+    const res = await releaseLobbyCalcTurn(lobby.room.id);
+    if (res.ok && typeof res.seq === 'number') {
+      const released: SharedCalcState = {
+        seq: res.seq,
+        expression: res.expression ?? sharedCalcRef.current.expression,
+        resultPreview: res.result_preview ?? sharedCalcRef.current.resultPreview,
+        editorId: null,
+        editorUsername: null,
+        lockExpiresAt: null,
+        lastKey: null,
+      };
+      sharedCalcRef.current = released.seq > sharedCalcRef.current.seq ? released : sharedCalcRef.current;
+      setSharedCalc((prev) => (released.seq > prev.seq ? released : prev));
+      void lobbyChannelRef.current?.send({
+        type: 'broadcast',
+        event: 'calc_state',
+        payload: released,
+      });
+    }
+  }, [lobby]);
+
+  const drainCalcQueue = useCallback(async () => {
+    if (calcWorkerRunningRef.current) return;
+    if (!lobby || !profile) {
+      calcQueueRef.current = [];
+      return;
+    }
+
+    calcWorkerRunningRef.current = true;
+    try {
+      while (calcQueueRef.current.length > 0) {
+        const key = calcQueueRef.current.shift()!;
+        const current = sharedCalcRef.current;
+
+        if (key === '=') {
+          if (lobby.room.leader_id !== profile.id) {
+            soundEngine.playErrorBeep();
+            const msg = 'EL LÍDER DEBE INICIAR LA BATALLA';
+            setSharedCalcError(msg);
+            showNotice(msg);
+            void submitLobbyCalcInput(lobby.room.id, '=', current.expression, current.resultPreview);
+            calcQueueRef.current = [];
+            break;
+          }
+
+          const evalRes = evaluateExpression(current.expression || '0');
+          if (!evalRes.ok) {
+            soundEngine.playErrorBeep();
+            setSharedCalcError(evalRes.message);
+            calcQueueRef.current = [];
+            break;
+          }
+
+          soundEngine.playEqualsResult();
+          const res = await submitLobbyCalcInput(
+            lobby.room.id,
+            '=',
+            current.expression || '0',
+            evalRes.formatted
+          );
+
+          if (!res.ok) {
+            soundEngine.playErrorBeep();
+            setSharedCalcError(res.message ?? 'No se pudo iniciar la operación.');
+            calcQueueRef.current = [];
+            break;
+          }
+
+          const nextState: SharedCalcState = {
+            seq: res.seq ?? current.seq + 1,
+            expression: res.expression ?? (current.expression || '0'),
+            resultPreview: res.result_preview ?? evalRes.formatted,
+            editorId: null,
+            editorUsername: null,
+            lockExpiresAt: null,
+            lastKey: '=',
+          };
+          sharedCalcRef.current = nextState;
+          setSharedCalc((prev) => (nextState.seq > prev.seq ? nextState : prev));
+          void lobbyChannelRef.current?.send({
+            type: 'broadcast',
+            event: 'calc_state',
+            payload: nextState,
+          });
+          showNotice(`Resultado sincronizado: ${evalRes.formatted}`);
+          continue;
+        }
+
+        const next = applyCalculatorKey(current.expression, current.resultPreview, key);
+        const res = await submitLobbyCalcInput(
+          lobby.room.id,
+          key,
+          next.expression,
+          next.resultPreview
+        );
+
+        if (!res.ok) {
+          soundEngine.playErrorBeep();
+          setSharedCalcError(res.message ?? 'Turno ocupado.');
+          calcQueueRef.current = [];
+          void refreshLobby();
+          break;
+        }
+
+        const nextState: SharedCalcState = {
+          seq: res.seq ?? current.seq + 1,
+          expression: res.expression ?? next.expression,
+          resultPreview: res.result_preview ?? next.resultPreview,
+          editorId: res.editor_id ?? null,
+          editorUsername: res.editor_username ?? null,
+          lockExpiresAt: res.lock_expires_at ?? null,
+          lastKey: key,
+        };
+        sharedCalcRef.current = nextState;
+        setSharedCalc((prev) => (nextState.seq > prev.seq ? nextState : prev));
+        void lobbyChannelRef.current?.send({
+          type: 'broadcast',
+          event: 'calc_state',
+          payload: nextState,
+        });
+      }
+    } finally {
+      calcWorkerRunningRef.current = false;
+    }
+  }, [lobby, profile, showNotice, refreshLobby]);
+
+  const handleSharedCalcKeyPress = useCallback(
+    (key: string) => {
+      if (!lobby || !profile) return;
+
+      setSharedCalcError(null);
+      setSharedActiveKey(key);
+      window.setTimeout(() => {
+        setSharedActiveKey((cur) => (cur === key ? null : cur));
+      }, 110);
+
+      if (key !== '=') {
+        const isOp = key === '+' || key === '-' || key === '*' || key === '/';
+        if (isOp) {
+          soundEngine.playOperatorPress();
+        } else {
+          soundEngine.playKeyPress();
+        }
+      }
+
+      if (calcQueueRef.current.length < 12) {
+        calcQueueRef.current.push(key);
+        void drainCalcQueue();
+      }
+    },
+    [lobby, profile, drainCalcQueue]
+  );
 
   const handleTriggerFracture = useCallback((config: BattleConfig, rawExpression: string) => {
     setBattleConfig(config);
@@ -689,17 +966,50 @@ export const App: React.FC = () => {
                       }}
                       onLeaveLobby={handleLeaveLobby}
                       onStartBattle={() => {
-                        showNotice('Usa = en la calculadora inferior (sincronización co-op en Fases 7-8).');
+                        void handleSharedCalcKeyPress('=');
                       }}
                       onViewPlayer={(p) => setViewingMemberProfile(p)}
                     />
                   )}
 
-                  <CalculatorController
-                    winStreak={profile.current_streak}
-                    disabled={false}
-                    onTriggerFracture={handleTriggerFracture}
-                  />
+                  {(() => {
+                    const lockValid =
+                      Boolean(sharedCalc.editorId) &&
+                      Boolean(sharedCalc.lockExpiresAt) &&
+                      new Date(sharedCalc.lockExpiresAt!).getTime() > nowTick;
+                    const activeEditorId = lockValid ? sharedCalc.editorId : null;
+                    const activeEditorName = lockValid ? sharedCalc.editorUsername : null;
+                    const isLeader = lobby ? lobby.room.leader_id === profile.id : true;
+
+                    return (
+                      <CalculatorController
+                        winStreak={profile.current_streak}
+                        disabled={false}
+                        externalExpression={lobby ? sharedCalc.expression : undefined}
+                        externalResult={lobby ? sharedCalc.resultPreview : undefined}
+                        sharedMode={
+                          lobby
+                            ? {
+                                editorUsername: activeEditorName,
+                                isOwnTurn: activeEditorId === profile.id,
+                                lockedByOther:
+                                  Boolean(activeEditorId) && activeEditorId !== profile.id,
+                                isLeader,
+                                externalError: sharedCalcError,
+                                activeKeyOverride: sharedActiveKey,
+                                onKeyPress: (k) => {
+                                  void handleSharedCalcKeyPress(k);
+                                },
+                                onReleaseTurn: () => {
+                                  void handleReleaseSharedTurn();
+                                },
+                              }
+                            : undefined
+                        }
+                        onTriggerFracture={handleTriggerFracture}
+                      />
+                    );
+                  })()}
 
                   {settings.gameplay.showTips && (
                     <div className="mt-5 max-w-sm px-3.5 py-2 border border-[#222227] bg-[#0a0a0c]/90 text-[11px] font-mono-rpg text-[#9a9aa2] text-center">

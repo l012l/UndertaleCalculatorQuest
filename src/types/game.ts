@@ -183,11 +183,67 @@ export interface LobbyRoom {
   status: 'waiting' | 'in_battle' | 'closed';
   max_players: number;
   leader_disconnected_at: string | null;
+  active_session_id?: string | null;
   calc_expression: string;
+  calc_result_preview: string | null;
+  calc_last_key: string | null;
+  calc_seq: number;
   calc_editor_id: string | null;
   calc_lock_expires_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface GameSessionParticipant {
+  user_id: string;
+  username: string;
+  avatar_url: string | null;
+  is_leader: boolean;
+  slot_index: number;
+  hp: number;
+  max_hp: number;
+  alive: boolean;
+}
+
+export interface GameSessionRecord {
+  id: string;
+  lobby_id: string;
+  started_by: string;
+  seed: number;
+  start_at: string;
+  expression: string;
+  formatted_result: string;
+  result_value: number;
+  operator: BattleOperator;
+  difficulty_level: number;
+  duration_ms: number;
+  status: 'fracturing' | 'active' | 'won' | 'lost' | 'aborted';
+  participants: GameSessionParticipant[];
+  all_survived: boolean;
+  bonus_points: number;
+  reward_points: number;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface CoopHeartSnapshot {
+  sessionId: string;
+  userId: string;
+  x: number;
+  y: number;
+  hp: number;
+  alive: boolean;
+  seq: number;
+}
+
+export interface SharedCalcState {
+  seq: number;
+  expression: string;
+  resultPreview: string | null;
+  editorId: string | null;
+  editorUsername: string | null;
+  lockExpiresAt: string | null;
+  lastKey: string | null;
 }
 
 export interface LobbyMember {
@@ -218,6 +274,7 @@ export interface LobbySnapshot {
   room: LobbyRoom;
   members: LobbyMember[];
   invites: LobbyInvite[];
+  active_session?: GameSessionRecord | null;
 }
 
 export interface DifficultyProfile {
@@ -241,6 +298,11 @@ export interface BattleConfig {
   difficulty: DifficultyProfile;
   maxHp: number;
   streakAtStart: number;
+  seed?: number;
+  coopSessionId?: string;
+  startAtMs?: number;
+  participants?: GameSessionParticipant[];
+  localUserId?: string;
 }
 
 export interface BattleTelemetry {
@@ -266,4 +328,7 @@ export interface BattleResult {
   maxHp: number;
   attacksDodged: number;
   rewardPoints: number;
+  allSurvived?: boolean;
+  bonusPoints?: number;
+  coopParticipants?: GameSessionParticipant[];
 }

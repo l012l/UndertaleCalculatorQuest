@@ -25,6 +25,61 @@ export const PixelHeartIcon: React.FC<IconProps> = ({ size = 20, className = '' 
   </svg>
 );
 
+/** Differentiated pixel heart icon for party HUD (slot 0 crimson leader, slots 1..3 monochrome guests) */
+export const CoopHeartIcon: React.FC<{
+  slotIndex: number;
+  alive?: boolean;
+  size?: number;
+  className?: string;
+}> = ({ slotIndex, alive = true, size = 14, className = '' }) => {
+  if (!alive) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 16 16"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+        className={`opacity-45 ${className}`}
+        shapeRendering="crispEdges"
+      >
+        <path
+          d="M2 3H6V4H7V5H9V4H10V3H14V4H15V8H14V10H12V12H10V14H6V12H4V10H2V8H1V4H2V3Z"
+          stroke="#6e6e78"
+          strokeWidth="1.4"
+        />
+      </svg>
+    );
+  }
+  if (slotIndex === 0) {
+    return <PixelHeartIcon size={size} className={className} />;
+  }
+  const fill =
+    slotIndex === 1 ? '#f4f4f2' : slotIndex === 2 ? 'none' : '#3a3a44';
+  const stroke =
+    slotIndex === 1 ? '#8e8e98' : slotIndex === 2 ? '#c8c8d0' : '#f4f4f2';
+
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className={className}
+      shapeRendering="crispEdges"
+    >
+      <path
+        d="M2 3H6V4H7V5H9V4H10V3H14V4H15V8H14V10H12V12H10V14H6V12H4V10H2V8H1V4H2V3Z"
+        fill={fill}
+        stroke={stroke}
+        strokeWidth="1.2"
+      />
+      {slotIndex === 2 && <rect x="7" y="7" width="2" height="2" fill="#f4f4f2" />}
+    </svg>
+  );
+};
+
 /** Crisp pixel gear icon in monochrome */
 export const PixelGearIcon: React.FC<IconProps> = ({ size = 16, className = '' }) => (
   <svg

@@ -1,11 +1,13 @@
 import Phaser from 'phaser';
 import { registerCombatTextures } from './textures';
+import { createSeededRng } from './prng';
 import { soundEngine } from '../audio/soundEngine';
 import type {
   AttackId,
   BattleConfig,
   BattleResult,
   BattleTelemetry,
+  GameSessionParticipant,
   KeyBindings,
 } from '../types/game';
 
@@ -22,6 +24,18 @@ export interface CombatSceneHooks {
   getTouchVector: () => TouchInputVector;
   onTelemetry: (telemetry: BattleTelemetry) => void;
   onBattleComplete: (result: BattleResult) => void;
+  onCoopHeartMove?: (x: number, y: number, hp: number, alive: boolean) => void;
+  onCoopStateChange?: (hp: number, alive: boolean, survivalMs: number) => void;
+}
+
+interface RemoteHeartActor {
+  sprite: Phaser.GameObjects.Image;
+  label: Phaser.GameObjects.Text;
+  targetX: number;
+  targetY: number;
+  hp: number;
+  alive: boolean;
+  slotIndex: number;
 }
 
 interface ProjectileMeta {
@@ -67,6 +81,8 @@ export class CombatScene extends Phaser.Scene {
   private readonly arenaH = 294;
 
   private player!: Phaser.Physics.Arcade.Image;
+  private localLabel: Phaser.GameObjects.Text | null = null;
+  private remoteHearts = new Map<string, RemoteHeartActor>();
   private projectiles!: Phaser.Physics.Arcade.Group;
   private telegraphLayer!: Phaser.GameObjects.Graphics;
   private arenaBorder!: Phaser.GameObjects.Graphics;
@@ -75,6 +91,9 @@ export class CombatScene extends Phaser.Scene {
   private rightHand!: Phaser.GameObjects.Image;
   private bossCoreText!: Phaser.GameObjects.Text;
 
+  private rng: () => number = Math.random;
+  private isCoop = false;
+  private eliminated = false;
   private hp = 20;
   private maxHp = 20;
   private elapsedMs = 0;
@@ -86,6 +105,8 @@ export class CombatScene extends Phaser.Scene {
   private bossStateText = 'LA MANO DEL RESULTADO te observa.';
   private ended = false;
   private lastTelemetryAt = 0;
+  private lastPosBroadcastAt = 0;
+  private customAddedKeys: Phaser.Input.Keyboard.Key[] = [];
 
   private keyMap: Record<string, Phaser.Input.Keyboard.Key> = {};
   private arrowKeys!: Phaser.Types.Input.Keyboard.CursorKeys;
@@ -111,13 +132,40 @@ export class CombatScene extends Phaser.Scene {
     registerCombatTextures(this);
 
     const { config } = this.hooks;
+    this.isCoop = Boolean(config.coopSessionId);
+    this.rng = createSeededRng(config.seed ?? Math.floor(Math.random() * 2147483640) + 1);
     this.hp = config.maxHp;
     this.maxHp = config.maxHp;
+    this.eliminated = false;
     this.elapsedMs = 0;
     this.attacksDodged = 0;
     this.ended = false;
     this.nextAttackAt = 580;
     this.attackWaveIndex = 0;
+    this.remoteHearts.clear();
+
+    const localParticipant = config.participants?.find((p) => p.user_id === config.localUserId);
+    const localSlot = localParticipant?.slot_index ?? 0;
+    if (localParticipant) {
+      this.hp = localParticipant.hp;
+      this.maxHp = localParticipant.max_hp;
+      this.eliminated = !localParticipant.alive;
+    }
+
+    // Reconnection catch-up to synchronized session elapsed time & deterministic RNG phase
+    if (this.isCoop && config.startAtMs) {
+      const catchup = Math.max(0, Math.min(config.difficulty.durationMs - 250, Date.now() - config.startAtMs));
+      if (catchup > 500) {
+        this.elapsedMs = catchup;
+        while (this.nextAttackAt < catchup) {
+          this.attackWaveIndex++;
+          this.attacksDodged++;
+          this.rng();
+          this.rng();
+          this.nextAttackAt += config.difficulty.attackIntervalMs + 650;
+        }
+      }
+    }
 
     // Pure deep black backdrop
     this.cameras.main.setBackgroundColor('#050506');
@@ -178,11 +226,78 @@ export class CombatScene extends Phaser.Scene {
       this.arenaH - pad * 2
     );
 
-    // Player Crimson Pixel Heart starts cleanly at center (matching Phase 5/6 handoff)
+    const spawnCount = Math.max(1, config.participants?.length ?? 1);
+    const spawnOffsetX =
+      this.isCoop && spawnCount > 1 ? (localSlot - (spawnCount - 1) / 2) * 44 : 0;
+    const localTexture =
+      !this.isCoop || localSlot === 0
+        ? 'pixel-heart'
+        : `pixel-heart-guest-${((localSlot - 1) % 3) + 1}`;
+
+    // Spawn remote teammates' pixel hearts (distinct sprites from leader's crimson heart)
+    if (this.isCoop && config.participants) {
+      for (const p of config.participants) {
+        if (p.user_id === config.localUserId) continue;
+        const rOffsetX = (p.slot_index - (spawnCount - 1) / 2) * 44;
+        const rx = this.arenaX + this.arenaW / 2 + rOffsetX;
+        const ry = this.arenaY + this.arenaH / 2;
+        const tex =
+          p.is_leader || p.slot_index === 0
+            ? 'pixel-heart'
+            : `pixel-heart-guest-${((p.slot_index - 1) % 3) + 1}`;
+
+        const rSprite = this.add
+          .image(rx, ry, tex)
+          .setScale(0.72)
+          .setDepth(18)
+          .setAlpha(p.alive ? 0.92 : 0.22);
+
+        const rLabel = this.add
+          .text(rx, ry - 18, p.username, {
+            fontFamily: '"IBM Plex Mono", monospace',
+            fontSize: '9px',
+            color: p.alive ? '#d4d4dc' : '#64646d',
+            stroke: '#050506',
+            strokeThickness: 3,
+          })
+          .setOrigin(0.5)
+          .setDepth(19);
+
+        this.remoteHearts.set(p.user_id, {
+          sprite: rSprite,
+          label: rLabel,
+          targetX: rx,
+          targetY: ry,
+          hp: p.hp,
+          alive: p.alive,
+          slotIndex: p.slot_index,
+        });
+      }
+    }
+
+    // Player Pixel Heart starts cleanly inside center zone
     this.player = this.physics.add
-      .image(this.arenaX + this.arenaW / 2, this.arenaY + this.arenaH / 2, 'pixel-heart')
+      .image(
+        this.arenaX + this.arenaW / 2 + spawnOffsetX,
+        this.arenaY + this.arenaH / 2,
+        localTexture
+      )
       .setScale(0.72)
-      .setDepth(20);
+      .setDepth(20)
+      .setAlpha(this.eliminated ? 0.25 : 1);
+
+    if (this.isCoop && localParticipant) {
+      this.localLabel = this.add
+        .text(this.player.x, this.player.y - 18, `${localParticipant.username}`, {
+          fontFamily: '"IBM Plex Mono", monospace',
+          fontSize: '9px',
+          color: '#f4f4f2',
+          stroke: '#050506',
+          strokeThickness: 3,
+        })
+        .setOrigin(0.5)
+        .setDepth(21);
+    }
 
     const body = this.player.body as Phaser.Physics.Arcade.Body;
     body.setCollideWorldBounds(true);
@@ -219,23 +334,86 @@ export class CombatScene extends Phaser.Scene {
 
   private setupCustomKeys(): void {
     if (!this.input.keyboard) return;
+    for (const k of this.customAddedKeys) {
+      this.input.keyboard.removeKey(k, true);
+    }
+    this.customAddedKeys = [];
+
     const kb = this.hooks.keyBindings;
     const mapCode = (code: string): number => {
-      const upper = code.replace('Key', '').replace('Digit', '').toUpperCase();
+      let upper = code.toUpperCase();
+      if (upper.startsWith('KEY')) upper = upper.slice(3);
+      else if (upper.startsWith('DIGIT')) upper = upper.slice(5);
+      else if (upper.startsWith('ARROW')) upper = upper.slice(5);
       const codes = Phaser.Input.Keyboard.KeyCodes as unknown as Record<string, number>;
       return codes[upper] ?? Phaser.Input.Keyboard.KeyCodes.W;
     };
 
-    this.keyMap = {
-      up: this.input.keyboard.addKey(mapCode(kb.up), false),
-      down: this.input.keyboard.addKey(mapCode(kb.down), false),
-      left: this.input.keyboard.addKey(mapCode(kb.left), false),
-      right: this.input.keyboard.addKey(mapCode(kb.right), false),
-      w: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.W, false),
-      a: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.A, false),
-      s: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.S, false),
-      d: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.D, false),
+    const register = (code: number): Phaser.Input.Keyboard.Key => {
+      const key = this.input.keyboard!.addKey(code, false);
+      this.customAddedKeys.push(key);
+      return key;
     };
+
+    this.keyMap = {
+      up: register(mapCode(kb.up)),
+      down: register(mapCode(kb.down)),
+      left: register(mapCode(kb.left)),
+      right: register(mapCode(kb.right)),
+      w: register(Phaser.Input.Keyboard.KeyCodes.W),
+      a: register(Phaser.Input.Keyboard.KeyCodes.A),
+      s: register(Phaser.Input.Keyboard.KeyCodes.S),
+      d: register(Phaser.Input.Keyboard.KeyCodes.D),
+    };
+  }
+
+  public applyRemoteHeartPosition(
+    userId: string,
+    x: number,
+    y: number,
+    hp: number,
+    alive: boolean
+  ): void {
+    const actor = this.remoteHearts.get(userId);
+    if (!actor) return;
+    actor.targetX = Phaser.Math.Clamp(x, this.arenaX + 12, this.arenaX + this.arenaW - 12);
+    actor.targetY = Phaser.Math.Clamp(y, this.arenaY + 12, this.arenaY + this.arenaH - 12);
+    actor.hp = hp;
+    actor.alive = alive;
+    actor.sprite.setAlpha(alive ? 0.92 : 0.22);
+    actor.label.setColor(alive ? '#d4d4dc' : '#64646d');
+  }
+
+  public syncCoopParticipants(participants: GameSessionParticipant[]): void {
+    this.hooks.config.participants = participants;
+    for (const p of participants) {
+      if (p.user_id === this.hooks.config.localUserId) continue;
+      const actor = this.remoteHearts.get(p.user_id);
+      if (actor) {
+        actor.hp = p.hp;
+        actor.alive = p.alive;
+        actor.sprite.setAlpha(p.alive ? 0.92 : 0.22);
+        actor.label.setColor(p.alive ? '#d4d4dc' : '#64646d');
+      }
+    }
+  }
+
+  public forceTeamOutcome(won: boolean, rewardOverride?: number, allSurvived?: boolean, bonusPoints?: number): void {
+    if (this.ended) return;
+    if (won) {
+      this.ended = true;
+      this.clearAllCombatTimersAndBullets();
+      soundEngine.playVictory();
+      this.time.delayedCall(450, () => {
+        const res = this.buildResult(true);
+        if (rewardOverride !== undefined) res.rewardPoints = rewardOverride;
+        if (allSurvived !== undefined) res.allSurvived = allSurvived;
+        if (bonusPoints !== undefined) res.bonusPoints = bonusPoints;
+        this.hooks.onBattleComplete(res);
+      });
+    } else {
+      this.triggerDefeat();
+    }
   }
 
   private drawArenaBorder(color: number): void {
@@ -258,7 +436,17 @@ export class CombatScene extends Phaser.Scene {
     this.elapsedMs += dt;
 
     this.updatePlayerMovement();
+    this.updateRemoteHearts();
     this.updateProjectiles(dt);
+
+    if (this.localLabel) {
+      this.localLabel.setPosition(this.player.x, this.player.y - 18);
+    }
+
+    if (this.isCoop && this.elapsedMs - this.lastPosBroadcastAt >= 45) {
+      this.lastPosBroadcastAt = this.elapsedMs;
+      this.hooks.onCoopHeartMove?.(this.player.x, this.player.y, this.hp, !this.eliminated);
+    }
 
     if (this.elapsedMs >= this.hooks.config.difficulty.durationMs) {
       this.triggerVictory();
@@ -269,10 +457,12 @@ export class CombatScene extends Phaser.Scene {
       this.launchNextAttackWave();
     }
 
-    if (this.elapsedMs < this.invulnerableUntil) {
-      this.player.setAlpha(Math.floor(this.elapsedMs / 75) % 2 === 0 ? 0.3 : 1);
-    } else if (this.player.alpha !== 1) {
-      this.player.setAlpha(1);
+    if (!this.eliminated) {
+      if (this.elapsedMs < this.invulnerableUntil) {
+        this.player.setAlpha(Math.floor(this.elapsedMs / 75) % 2 === 0 ? 0.3 : 1);
+      } else if (this.player.alpha !== 1) {
+        this.player.setAlpha(1);
+      }
     }
 
     if (this.elapsedMs - this.lastTelemetryAt > 65) {
@@ -280,8 +470,20 @@ export class CombatScene extends Phaser.Scene {
     }
   }
 
+  private updateRemoteHearts(): void {
+    for (const actor of this.remoteHearts.values()) {
+      actor.sprite.x = Phaser.Math.Linear(actor.sprite.x, actor.targetX, 0.36);
+      actor.sprite.y = Phaser.Math.Linear(actor.sprite.y, actor.targetY, 0.36);
+      actor.label.setPosition(actor.sprite.x, actor.sprite.y - 18);
+    }
+  }
+
   private updatePlayerMovement(): void {
     const body = this.player.body as Phaser.Physics.Arcade.Body;
+    if (this.eliminated) {
+      body.setVelocity(0, 0);
+      return;
+    }
     const speed = 215;
 
     let vx = 0;
@@ -404,7 +606,7 @@ export class CombatScene extends Phaser.Scene {
     const chosen =
       this.attackWaveIndex < pool.length
         ? attackId
-        : pool[Math.floor(Math.random() * pool.length)];
+        : pool[Math.floor(this.rng() * pool.length)];
 
     this.attackWaveIndex++;
     this.currentAttackLabel = ATTACK_LABELS[chosen];
@@ -500,11 +702,11 @@ export class CombatScene extends Phaser.Scene {
 
       for (let i = 0; i < count; i++) {
         this.scheduleSafe(i * 115, () => {
-          const angleSpread = (i - (count - 1) / 2) * 0.24 + (Math.random() - 0.5) * 0.08;
+          const angleSpread = (i - (count - 1) / 2) * 0.24 + (this.rng() - 0.5) * 0.08;
           const dirX = useLeft ? Math.cos(angleSpread) : -Math.cos(angleSpread);
           const dirY = Math.sin(angleSpread);
           const spawnX = useLeft ? this.arenaX + 10 : this.arenaX + this.arenaW - 10;
-          const spawnY = targetY + (Math.random() - 0.5) * 28;
+          const spawnY = targetY + (this.rng() - 0.5) * 28;
           const sym = symbols[i % symbols.length];
 
           this.spawnSymbolProjectile(spawnX, spawnY, sym, '#f4f4f2', {
@@ -534,7 +736,7 @@ export class CombatScene extends Phaser.Scene {
   private attackLluviaCifras(): void {
     const { projectileSpeed, projectileCountMultiplier } = this.hooks.config.difficulty;
     const cols = 7;
-    const safeCol = Math.floor(Math.random() * cols);
+    const safeCol = Math.floor(this.rng() * cols);
     const safeCol2 = (safeCol + 3) % cols;
     const stepW = (this.arenaW - 36) / (cols - 1);
 
@@ -556,8 +758,8 @@ export class CombatScene extends Phaser.Scene {
 
       dropIndices.forEach((c, idx) => {
         this.scheduleSafe((idx % 3) * 110, () => {
-          const x = this.arenaX + 18 + c * stepW + (Math.random() - 0.5) * 10;
-          const digit = String(Math.floor(Math.random() * 10));
+          const x = this.arenaX + 18 + c * stepW + (this.rng() - 0.5) * 10;
+          const digit = String(Math.floor(this.rng() * 10));
           this.spawnSymbolProjectile(x, this.arenaY + 8, digit, '#f4f4f2', {
             vx: 0,
             vy: projectileSpeed * 0.95,
@@ -754,10 +956,16 @@ export class CombatScene extends Phaser.Scene {
 
       pts.forEach((pt, idx) => {
         this.scheduleSafe(idx * 95, () => {
-          const angleToPlayer = Phaser.Math.Angle.Between(pt.x, pt.y, this.player.x, this.player.y);
+          const targetX = this.isCoop
+            ? this.arenaX + this.arenaW * (0.28 + this.rng() * 0.44)
+            : this.player.x;
+          const targetY = this.isCoop
+            ? this.arenaY + this.arenaH * (0.38 + this.rng() * 0.36)
+            : this.player.y;
+          const angleToTarget = Phaser.Math.Angle.Between(pt.x, pt.y, targetX, targetY);
           this.spawnSpriteProjectile(pt.x, pt.y, 'proj-orb', {
-            vx: Math.cos(angleToPlayer) * projectileSpeed * 0.95,
-            vy: Math.sin(angleToPlayer) * projectileSpeed * 0.95,
+            vx: Math.cos(angleToTarget) * projectileSpeed * 0.95,
+            vy: Math.sin(angleToTarget) * projectileSpeed * 0.95,
             maxAgeMs: 3800,
           });
         });
@@ -918,7 +1126,7 @@ export class CombatScene extends Phaser.Scene {
   }
 
   private handlePlayerHit(projObj: Phaser.GameObjects.GameObject): void {
-    if (this.ended) return;
+    if (this.ended || this.eliminated) return;
     if (this.elapsedMs < this.invulnerableUntil) return;
 
     projObj.destroy();
@@ -952,10 +1160,32 @@ export class CombatScene extends Phaser.Scene {
       this.cameras.main.shake(130, 0.007);
     }
 
-    this.bossStateText = 'Impacto registrado en el núcleo.';
+    const alive = this.hp > 0;
+    this.bossStateText = alive
+      ? 'Impacto registrado en el núcleo.'
+      : this.isCoop
+      ? 'Núcleo fracturado — observando al equipo.'
+      : 'Impacto registrado en el núcleo.';
+
+    if (this.isCoop) {
+      this.hooks.onCoopHeartMove?.(this.player.x, this.player.y, this.hp, alive);
+      this.hooks.onCoopStateChange?.(this.hp, alive, this.elapsedMs);
+    }
+
     this.emitTelemetry(true);
 
-    if (this.hp <= 0) {
+    if (!alive) {
+      if (this.isCoop) {
+        const anyTeammateAlive = Array.from(this.remoteHearts.values()).some((a) => a.alive);
+        if (anyTeammateAlive) {
+          this.eliminated = true;
+          const body = this.player.body as Phaser.Physics.Arcade.Body;
+          body.setVelocity(0, 0);
+          this.player.setAlpha(0.25);
+          if (this.localLabel) this.localLabel.setColor('#64646d');
+          return;
+        }
+      }
       this.triggerDefeat();
     }
   }

@@ -1,0 +1,4 @@
+-- Phase 8 & 9: Cooperative Multi-Heart Game Sessions, Events, Anti-Cheat Validation & Mid-Battle Reconnection
+-- Note: Applied via apply_migration 0007_coop_game_sessions on project bpeeyusgdughmbvoquky.
+-- Contains public.game_sessions, public.game_events, lobby_rooms.active_session_id, RLS, Realtime,
+-- and SECURITY DEFINER RPCs: start_coop_battle, mark_coop_session_active, report_coop_player_state, complete_coop_battle.

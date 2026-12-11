@@ -67,6 +67,71 @@ export function registerCombatTextures(scene: Phaser.Scene): void {
     drawGridPixels(ctx, rows, palette, 2);
   });
 
+  // 1b. Differentiated Guest Pixel Hearts (Monochrome indie aesthetic)
+  const guestRows = [
+    '................',
+    '..OOOO....OOOO..',
+    '.OBBBBO..OBBBBO.',
+    '.OBHHBOOOBBBBDO.',
+    '.OBHBBBBBBBBBDO.',
+    '.OBBBBBBBBBBBDO.',
+    '.OBBBBBBBBBBDO..'.padEnd(16, '.'),
+    '..OBBBBBBBBBDO..',
+    '..OBBBBBCCCCDO..',
+    '...OBBBBCCDO....',
+    '....OBBBBCDO....',
+    '.....OBBBDO.....',
+    '......OBDO......',
+    '.......OO.......',
+    '................',
+    '................',
+  ];
+
+  makePixelCanvas(scene, 'pixel-heart-guest-1', 32, 32, (ctx) => {
+    drawGridPixels(
+      ctx,
+      guestRows,
+      { O: '#0a0a0c', B: '#f4f4f2', H: '#ffffff', C: '#b8b8c0', D: '#6e6e78' },
+      2
+    );
+  });
+
+  makePixelCanvas(scene, 'pixel-heart-guest-2', 32, 32, (ctx) => {
+    const hollowRows = [
+      '................',
+      '..OOOO....OOOO..',
+      '.OBBBBO..OBBBBO.',
+      '.OB..BOOOB..BDO.',
+      '.OB...BBB...BDO.',
+      '.OB....H....BDO.',
+      '.OB...HHH...BDO.',
+      '..OB...H...BDO..',
+      '..OB.......BDO..',
+      '...OB.....BDO...',
+      '....OB...BDO....',
+      '.....OB.BDO.....',
+      '......OBDO......',
+      '.......OO.......',
+      '................',
+      '................',
+    ];
+    drawGridPixels(
+      ctx,
+      hollowRows,
+      { O: '#050506', B: '#c4c4cc', H: '#f4f4f2', D: '#787882' },
+      2
+    );
+  });
+
+  makePixelCanvas(scene, 'pixel-heart-guest-3', 32, 32, (ctx) => {
+    drawGridPixels(
+      ctx,
+      guestRows,
+      { O: '#f4f4f2', B: '#34343d', H: '#747480', C: '#1d1d24', D: '#141418' },
+      2
+    );
+  });
+
   // 2. LA MANO DEL RESULTADO — Strict Monochrome Animated Hand Frames (24x24 scaled 2x => 48x48)
   const monoHandPalette: Record<string, string> = {
     W: '#f4f4f2', // Pure white glove

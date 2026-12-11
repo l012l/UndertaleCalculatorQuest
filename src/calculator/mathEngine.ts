@@ -285,3 +285,62 @@ export function toggleSignInExpression(expr: string): string {
 
   return `${head}-${numPart}`;
 }
+
+/**
+ * Pure deterministic key-transition step for shared & solo calculator state.
+ */
+export function applyCalculatorKey(
+  prevExpr: string,
+  prevResult: string | null,
+  key: string
+): { expression: string; resultPreview: string | null } {
+  if (key === 'C') {
+    return { expression: '', resultPreview: null };
+  }
+
+  if (key === 'DEL') {
+    return { expression: prevExpr.slice(0, -1), resultPreview: null };
+  }
+
+  if (key === 'SIGN') {
+    return { expression: toggleSignInExpression(prevExpr), resultPreview: null };
+  }
+
+  const isOp = key === '+' || key === '-' || key === '*' || key === '/';
+  let base = prevExpr;
+  if (prevResult !== null) {
+    base = isOp ? prevResult : '';
+  }
+
+  if (base.length >= 42) {
+    return { expression: base, resultPreview: null };
+  }
+
+  if (isOp) {
+    if (!base) {
+      return { expression: key === '-' ? '-' : `0${key}`, resultPreview: null };
+    }
+    const lastChar = base.slice(-1);
+    if (lastChar === '+' || lastChar === '-' || lastChar === '*' || lastChar === '/') {
+      if (key === '-' && lastChar !== '-') {
+        return { expression: `${base}-`, resultPreview: null };
+      }
+      return { expression: `${base.slice(0, -1)}${key}`, resultPreview: null };
+    }
+    return { expression: `${base}${key}`, resultPreview: null };
+  }
+
+  if (key === '.') {
+    const lastNum = base.split(/[+\-*/]/).pop() ?? '';
+    if (lastNum.includes('.')) return { expression: base, resultPreview: null };
+    if (!lastNum) return { expression: `${base}0.`, resultPreview: null };
+    return { expression: `${base}.`, resultPreview: null };
+  }
+
+  if (key === '%') {
+    if (!base || /[+\-*/.%]$/.test(base)) return { expression: base, resultPreview: null };
+    return { expression: `${base}%`, resultPreview: null };
+  }
+
+  return { expression: `${base}${key}`, resultPreview: null };
+}
