@@ -53,28 +53,92 @@ export function getDifficultyTier(level: number): DifficultyTier {
 }
 
 /**
- * Logarithmic progression across 1..1000 driven by magnitude, active win streak,
- * and historical victories. Safe for negatives, 0, NaN, Infinity, and massive values.
+ * Deterministic progression across 1..1000 driven strictly by mathematical result magnitude
+ * (exact parity with PostgreSQL `internal.compute_difficulty_level`), so any unlocked level
+ * remains repeatable with the same operation regardless of win streak or victory count.
  */
 export function computeDifficultyLevel(
   resultValue: number,
-  winStreak = 0,
-  totalVictories = 0
+  _winStreak = 0,
+  _totalVictories = 0
 ): number {
   if (Number.isNaN(resultValue)) return 1;
   if (!Number.isFinite(resultValue)) return 1000;
 
   const safeAbs = Math.abs(resultValue);
-  const safeStreak = Number.isFinite(winStreak) ? Math.max(0, winStreak) : 0;
-  const safeWins = Number.isFinite(totalVictories) ? Math.max(0, totalVictories) : 0;
-
   const logVal = Math.log10(1 + safeAbs);
-  const magnitudeScore = 10 * logVal + 4.15 * logVal * logVal;
-  const streakScore = 3.5 * Math.sqrt(safeStreak);
-  const masteryScore = 1.8 * Math.sqrt(safeWins);
-
-  const raw = 1 + Math.floor(magnitudeScore + streakScore + masteryScore);
+  const raw = 1 + Math.floor(4.33 * logVal * logVal + 1.8 * logVal);
   return clamp(raw, 1, 1000);
+}
+
+/**
+ * Deterministic client preview matching `internal.compute_individual_reward`.
+ * Authoritative points & level unlocks are always computed and persisted by the backend.
+ */
+export function computeIndividualRewardPreview(params: {
+  difficultyLevel: number;
+  durationMs: number;
+  survivalMs: number;
+  alive: boolean;
+  teamWon: boolean;
+  allSurvived?: boolean;
+  hpRemaining: number;
+  attacksDodged: number;
+  streak?: number;
+}): {
+  rewardPoints: number;
+  bonusPoints: number;
+  survivalPct: number;
+  phaseReached: number;
+  phaseProgress: number;
+} {
+  const diff = clamp(Math.round(params.difficultyLevel), 1, 1000);
+  const dur = Math.max(5000, Math.round(params.durationMs));
+  const surv =
+    params.teamWon && params.alive ? dur : clamp(Math.round(params.survivalMs), 0, dur);
+  const ratio = clamp(surv / dur, 0, 1);
+  const phaseCount = diff >= 501 ? 3 : diff >= 51 ? 2 : 1;
+  const scaled = ratio * phaseCount;
+  const phaseReached =
+    ratio >= 0.999 ? phaseCount : Math.min(phaseCount, 1 + Math.floor(scaled));
+  const phaseProgress =
+    ratio >= 0.999 ? 100 : clamp(Math.round((scaled - Math.floor(scaled)) * 100), 0, 100);
+
+  const base = 100 + Math.floor(diff * 8.0 + Math.sqrt(diff) * 45.0);
+  const dodged = clamp(Math.round(params.attacksDodged), 0, 300);
+  const hp = clamp(Math.round(params.hpRemaining), 0, 50);
+  const streak = clamp(Math.round(params.streak ?? 0), 0, 15);
+
+  let bonusPoints = 0;
+  let rewardPoints = 0;
+
+  if (params.teamWon && params.alive) {
+    if (params.allSurvived) {
+      bonusPoints = Math.max(40, Math.round(base * 0.25));
+    }
+    rewardPoints = Math.min(
+      50000,
+      base + dodged * 6 + hp * 3 + streak * 20 + bonusPoints
+    );
+  } else if (params.teamWon) {
+    rewardPoints = Math.min(
+      50000,
+      Math.max(10, Math.round(base * (0.1 + 0.8 * ratio)) + dodged * 4)
+    );
+  } else {
+    rewardPoints = Math.min(
+      50000,
+      Math.max(5, Math.round(base * (0.05 + 0.55 * ratio)) + dodged * 2)
+    );
+  }
+
+  return {
+    rewardPoints,
+    bonusPoints,
+    survivalPct: clamp(Math.round(ratio * 100), 0, 100),
+    phaseReached,
+    phaseProgress,
+  };
 }
 
 export function getUnlockedAttacks(level: number, operator: BattleOperator): AttackId[] {

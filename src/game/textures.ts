@@ -278,4 +278,96 @@ export function registerCombatTextures(scene: Phaser.Scene): void {
     ctx.fillStyle = '#f4f4f2';
     ctx.fillRect(1, 1, 4, 4);
   });
+
+  // 7. Monochrome Pixel Crown for Co-op Leader inside Arena (16x12)
+  makePixelCanvas(scene, 'pixel-crown', 16, 12, (ctx) => {
+    drawGridPixels(
+      ctx,
+      [
+        '................',
+        '.W....WW....W...',
+        '.WW..WWWW..WW...',
+        '.WWWWWWWWWWWW...',
+        '.WGWWGWWWGWWG...',
+        '.WWWWWWWWWWWW...',
+        '.WGGGGGGGGGGW...',
+        '..WWWWWWWWWW....',
+        '................',
+      ],
+      { W: '#f4f4f2', G: '#9a9aa2' },
+      1
+    );
+  });
+}
+
+/**
+ * Shared crimson heart texture resolver; preserves an extensible heartColor hook
+ * for future unlockable color customization without altering multiplayer logic.
+ */
+export function resolveHeartTextureKey(_slotIndex = 0, _heartColor?: string): string {
+  return 'pixel-heart';
+}
+
+/**
+ * Generates a compact 14x14 deterministic pixel avatar texture (or loads custom avatar_url
+ * asynchronously onto the same canvas texture) so every co-op player displays an avatar above their heart.
+ */
+export function ensureParticipantAvatarTexture(
+  scene: Phaser.Scene,
+  userId: string,
+  username: string,
+  avatarUrl?: string | null
+): string {
+  const key = `avatar-badge-${userId}`;
+  if (!scene.textures.exists(key)) {
+    const hash = Array.from(username || 'P').reduce(
+      (acc, ch) => acc * 31 + ch.charCodeAt(0),
+      7
+    );
+    const fg = hash % 2 === 0 ? '#f4f4f2' : '#c8c8d0';
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 14;
+    canvas.height = 14;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.imageSmoothingEnabled = false;
+      ctx.fillStyle = '#0e0e11';
+      ctx.fillRect(0, 0, 14, 14);
+      ctx.strokeStyle = '#5a5a66';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, 0.5, 13, 13);
+
+      ctx.fillStyle = fg;
+      for (let y = 0; y < 5; y++) {
+        for (let x = 0; x < 3; x++) {
+          const bit = (hash >> ((y * 3 + x) % 24)) & 1;
+          if (bit === 1 || (y === 2 && x === 2)) {
+            ctx.fillRect(2 + x * 2, 2 + y * 2, 2, 2);
+            if (x < 2) ctx.fillRect(2 + (4 - x) * 2, 2 + y * 2, 2, 2);
+          }
+        }
+      }
+
+      const canvasTex = scene.textures.addCanvas(key, canvas);
+      if (avatarUrl && canvasTex) {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          if (!scene.sys?.isActive() || !scene.textures.exists(key)) return;
+          try {
+            ctx.clearRect(0, 0, 14, 14);
+            ctx.drawImage(img, 1, 1, 12, 12);
+            ctx.strokeStyle = '#787886';
+            ctx.strokeRect(0.5, 0.5, 13, 13);
+            canvasTex.refresh();
+          } catch {
+            // Keep deterministic sigil fallback on tainted canvas / error
+          }
+        };
+        img.src = avatarUrl;
+      }
+    }
+  }
+  return key;
 }

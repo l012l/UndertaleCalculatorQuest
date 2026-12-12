@@ -394,6 +394,28 @@ textarea {
   100% { opacity: 0; }
 }
 
+@keyframes levelUnlockReveal {
+  0% {
+    opacity: 0;
+    transform: translateY(6px) scale(0.92);
+    letter-spacing: 0.28em;
+  }
+  55% {
+    opacity: 1;
+    transform: translateY(-1px) scale(1.03);
+    letter-spacing: 0.14em;
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    letter-spacing: 0.16em;
+  }
+}
+
+.animate-level-unlock {
+  animation: levelUnlockReveal 620ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 .animate-title-reveal {
   animation: titleReveal 900ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }

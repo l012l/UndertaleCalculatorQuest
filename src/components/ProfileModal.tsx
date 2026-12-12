@@ -179,10 +179,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 </div>
                 <div className="p-3 bg-[#0a0a0c] border border-[#26262c]">
                   <div className="text-[10px] font-display text-[#9a9aa2] mb-1">
-                    NIVEL MÁX. ALCANZADO
+                    NIVEL MÁX. DESBLOQUEADO
                   </div>
                   <div className="font-pixel text-sm text-[#f4f4f2]">
-                    NV.{Math.max(profile.max_level_reached, profile.best_difficulty)}
+                    NV.{Math.max(1, profile.max_level_reached || profile.level)}
                   </div>
                 </div>
                 <div className="p-3 bg-[#0a0a0c] border border-[#26262c]">
@@ -272,7 +272,11 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                                 : 'border-[#c82832] text-[#c82832] bg-[#160a0c]'
                             }`}
                           >
-                            {b.won ? `+${b.reward_points}` : 'DERROTA'}
+                            {b.won
+                              ? `+${b.reward_points}`
+                              : b.reward_points > 0
+                              ? `DERROTA · +${b.reward_points}`
+                              : 'DERROTA'}
                           </span>
                         </div>
                       ))}

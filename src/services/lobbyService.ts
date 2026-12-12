@@ -181,7 +181,15 @@ export async function startCoopBattle(params: {
   difficultyLevel: number;
   durationMs: number;
   maxHp?: number;
-}): Promise<{ ok: boolean; session?: GameSessionRecord; message?: string; code?: string }> {
+}): Promise<{
+  ok: boolean;
+  session?: GameSessionRecord;
+  message?: string;
+  code?: string;
+  unlocked_level?: number;
+  attempted_level?: number;
+  blocking_username?: string | null;
+}> {
   if (!supabase) return { ok: false, message: 'Sin conexión con Supabase.' };
   const { data, error } = await supabase.rpc('start_coop_battle', {
     p_lobby_id: params.lobbyId,
@@ -197,7 +205,15 @@ export async function startCoopBattle(params: {
     captureGameError(error, { action: 'startCoopBattle', lobbyId: params.lobbyId });
     return { ok: false, message: 'No se pudo iniciar la batalla cooperativa.' };
   }
-  return data as { ok: boolean; session?: GameSessionRecord; message?: string; code?: string };
+  return data as {
+    ok: boolean;
+    session?: GameSessionRecord;
+    message?: string;
+    code?: string;
+    unlocked_level?: number;
+    attempted_level?: number;
+    blocking_username?: string | null;
+  };
 }
 
 export async function markCoopSessionActive(sessionId: string): Promise<GameSessionRecord | null> {
@@ -216,7 +232,8 @@ export async function reportCoopPlayerState(
   sessionId: string,
   hp: number,
   alive: boolean,
-  survivalMs: number
+  survivalMs: number,
+  attacksDodged = 0
 ): Promise<{
   ok: boolean;
   already_completed?: boolean;
@@ -224,11 +241,12 @@ export async function reportCoopPlayerState(
   session?: GameSessionRecord;
 }> {
   if (!supabase) return { ok: false };
-  const { data, error } = await supabase.rpc('report_coop_player_state', {
+  const { data, error } = await supabase.rpc('report_coop_player_progress', {
     p_session_id: sessionId,
     p_hp: hp,
     p_alive: alive,
     p_survival_ms: Math.round(survivalMs),
+    p_attacks_dodged: Math.max(0, Math.round(attacksDodged)),
   });
   if (error) {
     captureGameError(error, { action: 'reportCoopPlayerState', sessionId });

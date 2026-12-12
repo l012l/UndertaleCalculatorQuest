@@ -121,7 +121,55 @@ export async function updateUsername(
   return { ok: true, profile: data as UserProfile };
 }
 
+export interface SoloSessionRecord {
+  id: string;
+  user_id: string;
+  expression: string;
+  formatted_result: string;
+  result_value: number;
+  operator: BattleOperator;
+  difficulty_level: number;
+  duration_ms: number;
+  status: 'active' | 'won' | 'lost' | 'aborted';
+}
+
+export async function startSoloBattle(
+  expression: string,
+  formattedResult?: string
+): Promise<{
+  ok: boolean;
+  code?: string;
+  unlocked_level?: number;
+  attempted_level?: number;
+  message?: string;
+  session?: SoloSessionRecord;
+  profile?: UserProfile;
+}> {
+  if (!supabase) return { ok: false, message: 'Sin conexión con Supabase.' };
+
+  const { data, error } = await supabase.rpc('start_solo_battle', {
+    p_expression: expression,
+    p_formatted_result: formattedResult ?? null,
+  });
+
+  if (error) {
+    captureGameError(error, { action: 'startSoloBattle' });
+    return { ok: false, message: 'No se pudo iniciar el combate.' };
+  }
+
+  return data as {
+    ok: boolean;
+    code?: string;
+    unlocked_level?: number;
+    attempted_level?: number;
+    message?: string;
+    session?: SoloSessionRecord;
+    profile?: UserProfile;
+  };
+}
+
 export async function recordBattleOnServer(params: {
+  sessionId?: string;
   expression: string;
   resultValue: number;
   operator: BattleOperator;
@@ -130,16 +178,26 @@ export async function recordBattleOnServer(params: {
   survivalMs: number;
   hpRemaining: number;
   attacksDodged: number;
-}): Promise<{ profile?: UserProfile; battle?: BattleRecord } | null> {
+}): Promise<{
+  ok?: boolean;
+  code?: string;
+  message?: string;
+  already_completed?: boolean;
+  profile?: UserProfile;
+  battle?: BattleRecord;
+  unlocked_level_before?: number;
+  unlocked_level_after?: number;
+  level_unlocked?: number | null;
+  phase_reached?: number;
+  phase_progress?: number;
+} | null> {
   if (!supabase) return null;
+  if (!params.sessionId) {
+    return { ok: false, code: 'SESSION_REQUIRED', message: 'Sesión de combate requerida.' };
+  }
 
-  const safeResult = Number.isFinite(params.resultValue) ? params.resultValue : 0;
-
-  const { data, error } = await supabase.rpc('record_battle_result', {
-    p_expression: params.expression,
-    p_result_value: safeResult,
-    p_operator: params.operator,
-    p_difficulty_level: params.difficultyLevel,
+  const { data, error } = await supabase.rpc('record_solo_battle_result', {
+    p_session_id: params.sessionId,
     p_won: params.won,
     p_survival_ms: Math.round(params.survivalMs),
     p_hp_remaining: Math.round(params.hpRemaining),
@@ -151,7 +209,19 @@ export async function recordBattleOnServer(params: {
     return null;
   }
 
-  return data as { profile?: UserProfile; battle?: BattleRecord };
+  return data as {
+    ok?: boolean;
+    code?: string;
+    message?: string;
+    already_completed?: boolean;
+    profile?: UserProfile;
+    battle?: BattleRecord;
+    unlocked_level_before?: number;
+    unlocked_level_after?: number;
+    level_unlocked?: number | null;
+    phase_reached?: number;
+    phase_progress?: number;
+  };
 }
 
 export async function fetchRecentBattles(userId: string, limit = 8): Promise<BattleRecord[]> {

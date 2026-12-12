@@ -6,13 +6,14 @@ import {
 } from '../calculator/mathEngine';
 import { buildDifficultyProfile } from '../game/difficulty';
 import { soundEngine } from '../audio/soundEngine';
-import type { BattleConfig } from '../types/game';
+import type { BattleConfig, LevelLockedNotice } from '../types/game';
 
 interface CalculatorChassisProps {
   expression: string;
   resultPreview: string | null;
   errorText: string | null;
   difficultyLabel: string | null;
+  isLockedDifficulty?: boolean;
   isHighMagnitude?: boolean;
   interactive: boolean;
   editKeysDisabled?: boolean;
@@ -60,6 +61,7 @@ export const CalculatorChassis: React.FC<CalculatorChassisProps> = ({
   resultPreview,
   errorText,
   difficultyLabel,
+  isLockedDifficulty = false,
   isHighMagnitude = false,
   interactive,
   editKeysDisabled = false,
@@ -118,13 +120,16 @@ export const CalculatorChassis: React.FC<CalculatorChassisProps> = ({
           </span>
           {difficultyLabel && !errorText && (
             <span
+              data-testid="calc-difficulty-badge"
               className={`text-[10px] font-display shrink-0 ml-2 px-1.5 py-0.5 border ${
-                isHighMagnitude
+                isLockedDifficulty
+                  ? 'border-[#c82832] text-[#c82832] bg-[#160a0c]'
+                  : isHighMagnitude
                   ? 'border-[#f4f4f2] text-[#f4f4f2]'
                   : 'border-[#33333b] text-[#9a9aa2]'
               }`}
             >
-              {difficultyLabel}
+              {isLockedDifficulty ? `BLOQ · ${difficultyLabel}` : difficultyLabel}
             </span>
           )}
         </div>
@@ -207,6 +212,10 @@ export interface SharedCalculatorModeProps {
 interface CalculatorControllerProps {
   winStreak: number;
   totalVictories?: number;
+  maxUnlockedLevel?: number;
+  teamMaxUnlockedLevel?: number;
+  teamLimitingUsername?: string | null;
+  externalLockedNotice?: LevelLockedNotice | null;
   disabled: boolean;
   externalExpression?: string;
   externalResult?: string | null;
@@ -217,6 +226,10 @@ interface CalculatorControllerProps {
 export const CalculatorController: React.FC<CalculatorControllerProps> = ({
   winStreak,
   totalVictories = 0,
+  maxUnlockedLevel = 1,
+  teamMaxUnlockedLevel,
+  teamLimitingUsername,
+  externalLockedNotice = null,
   disabled,
   externalExpression,
   externalResult,
@@ -228,12 +241,17 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
     externalResult ?? null
   );
   const [localErrorText, setLocalErrorText] = useState<string | null>(null);
+  const [localLockedNotice, setLocalLockedNotice] = useState<LevelLockedNotice | null>(null);
   const [localActiveKey, setLocalActiveKey] = useState<string | null>(null);
 
   const expression = sharedMode ? (externalExpression ?? '') : localExpression;
   const resultPreview = sharedMode ? (externalResult ?? null) : localResultPreview;
   const errorText = sharedMode ? sharedMode.externalError : localErrorText;
   const activeKey = sharedMode?.activeKeyOverride ?? localActiveKey;
+  const lockedNotice = sharedMode ? externalLockedNotice : (externalLockedNotice ?? localLockedNotice);
+  const effectiveMaxLevel = sharedMode
+    ? (teamMaxUnlockedLevel ?? maxUnlockedLevel)
+    : maxUnlockedLevel;
 
   useEffect(() => {
     if (!sharedMode && externalExpression !== undefined) {
@@ -257,8 +275,9 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
     return {
       label: `NV.${profile.level}`,
       isHigh: profile.level >= 101,
+      isLocked: profile.level > effectiveMaxLevel,
     };
-  }, [expression, winStreak, totalVictories]);
+  }, [expression, winStreak, totalVictories, effectiveMaxLevel]);
 
   const flashKey = (keyId: string) => {
     setLocalActiveKey(keyId);
@@ -283,6 +302,7 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
 
       flashKey(key);
       setLocalErrorText(null);
+      setLocalLockedNotice(null);
 
       if (key === '=') {
         const res = evaluateExpression(localExpression || '0');
@@ -292,15 +312,26 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
           return;
         }
 
-        soundEngine.playEqualsResult();
-        setLocalResultPreview(res.formatted);
-
         const battleConfig = buildDifficultyProfile(
           res.value,
           res.primaryOperator,
           winStreak,
           totalVictories
         );
+
+        if (battleConfig.level > maxUnlockedLevel) {
+          soundEngine.playErrorBeep();
+          setLocalResultPreview(res.formatted);
+          setLocalLockedNotice({
+            attemptedLevel: battleConfig.level,
+            maxUnlockedLevel,
+          });
+          return;
+        }
+
+        soundEngine.playEqualsResult();
+        setLocalResultPreview(res.formatted);
+
         const config: BattleConfig = {
           expression: res.normalizedExpression,
           formattedResult: res.formatted,
@@ -325,7 +356,16 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
       setLocalExpression(next.expression);
       setLocalResultPreview(next.resultPreview);
     },
-    [disabled, sharedMode, localExpression, localResultPreview, winStreak, totalVictories, onTriggerFracture]
+    [
+      disabled,
+      sharedMode,
+      localExpression,
+      localResultPreview,
+      winStreak,
+      totalVictories,
+      maxUnlockedLevel,
+      onTriggerFracture,
+    ]
   );
 
   useEffect(() => {
@@ -410,12 +450,48 @@ export const CalculatorController: React.FC<CalculatorControllerProps> = ({
         resultPreview={resultPreview}
         errorText={errorText}
         difficultyLabel={liveDifficultyInfo?.label ?? null}
+        isLockedDifficulty={liveDifficultyInfo?.isLocked ?? false}
         isHighMagnitude={liveDifficultyInfo?.isHigh ?? false}
         interactive={!disabled}
         editKeysDisabled={Boolean(sharedMode?.lockedByOther)}
         activeKey={activeKey}
         onButtonPress={handlePress}
       />
+
+      {lockedNotice && (
+        <div
+          data-testid="level-locked-notice"
+          role="alert"
+          className="w-[314px] sm:w-[356px] mt-3 px-3.5 py-2.5 bg-[#0a0a0c] border border-[#c82832] shadow-[inset_0_0_0_1px_rgba(200,40,50,0.22),0_12px_28px_rgba(0,0,0,0.75)] text-center space-y-1 animate-panel-enter"
+        >
+          <div className="font-pixel text-[10px] tracking-[0.14em] text-[#c82832]">
+            NIVEL BLOQUEADO
+          </div>
+          <div className="font-display text-[11px] tracking-wider text-[#f4f4f2]">
+            TU NIVEL MÁXIMO ACTUAL ES {lockedNotice.maxUnlockedLevel}
+          </div>
+          <div className="font-mono-rpg text-[11px] text-[#9a9aa2]">
+            {lockedNotice.blockingUsername ? (
+              <>
+                {lockedNotice.blockingUsername} necesita superar el nivel{' '}
+                {lockedNotice.maxUnlockedLevel} para avanzar (intento: NV.
+                {lockedNotice.attemptedLevel}).
+              </>
+            ) : (
+              <>
+                SUPERA EL NIVEL {lockedNotice.maxUnlockedLevel} PARA DESBLOQUEAR EL SIGUIENTE.
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {!lockedNotice && sharedMode && teamLimitingUsername && (
+        <div className="w-[314px] sm:w-[356px] mt-2.5 px-3 py-1 border border-[#2a2a32] bg-[#09090b] text-center text-[10px] font-mono-rpg text-[#9a9aa2]">
+          Límite de sala: <span className="text-[#f4f4f2]">NV.{effectiveMaxLevel}</span> (
+          {teamLimitingUsername})
+        </div>
+      )}
 
       <p className="mt-4 text-[11px] font-mono-rpg text-[#7c7c84] text-center max-w-xs tracking-wide">
         {sharedMode && !sharedMode.isLeader ? (

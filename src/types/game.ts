@@ -203,6 +203,23 @@ export interface GameSessionParticipant {
   hp: number;
   max_hp: number;
   alive: boolean;
+  heart_color?: string;
+  survival_ms?: number;
+  survival_pct?: number;
+  phase_reached?: number;
+  phase_progress?: number;
+  attacks_dodged?: number;
+  reward_points?: number;
+  bonus_points?: number;
+  unlocked_level_before?: number;
+  unlocked_level_after?: number;
+  level_unlocked?: number | null;
+}
+
+export interface LevelLockedNotice {
+  attemptedLevel: number;
+  maxUnlockedLevel: number;
+  blockingUsername?: string | null;
 }
 
 export interface GameSessionRecord {
@@ -302,6 +319,7 @@ export interface BattleConfig {
   difficulty: DifficultyProfile;
   maxHp: number;
   streakAtStart: number;
+  soloSessionId?: string;
   seed?: number;
   coopSessionId?: string;
   startAtMs?: number;
@@ -334,5 +352,10 @@ export interface BattleResult {
   rewardPoints: number;
   allSurvived?: boolean;
   bonusPoints?: number;
+  unlockedLevelBefore?: number;
+  unlockedLevelAfter?: number;
+  newlyUnlockedLevel?: number | null;
+  phaseReached?: number;
+  phaseProgress?: number;
   coopParticipants?: GameSessionParticipant[];
 }

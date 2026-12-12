@@ -1,5 +1,10 @@
 import Phaser from 'phaser';
-import { registerCombatTextures } from './textures';
+import {
+  ensureParticipantAvatarTexture,
+  registerCombatTextures,
+  resolveHeartTextureKey,
+} from './textures';
+import { computeIndividualRewardPreview } from './difficulty';
 import { createSeededRng } from './prng';
 import { soundEngine } from '../audio/soundEngine';
 import type {
@@ -25,12 +30,14 @@ export interface CombatSceneHooks {
   onTelemetry: (telemetry: BattleTelemetry) => void;
   onBattleComplete: (result: BattleResult) => void;
   onCoopHeartMove?: (x: number, y: number, hp: number, alive: boolean) => void;
-  onCoopStateChange?: (hp: number, alive: boolean, survivalMs: number) => void;
+  onCoopStateChange?: (hp: number, alive: boolean, survivalMs: number, attacksDodged: number) => void;
 }
 
 interface RemoteHeartActor {
   sprite: Phaser.GameObjects.Image;
   label: Phaser.GameObjects.Text;
+  avatar: Phaser.GameObjects.Image;
+  crown?: Phaser.GameObjects.Image;
   targetX: number;
   targetY: number;
   hp: number;
@@ -82,6 +89,8 @@ export class CombatScene extends Phaser.Scene {
 
   private player!: Phaser.Physics.Arcade.Image;
   private localLabel: Phaser.GameObjects.Text | null = null;
+  private localAvatar: Phaser.GameObjects.Image | null = null;
+  private localCrown: Phaser.GameObjects.Image | null = null;
   private remoteHearts = new Map<string, RemoteHeartActor>();
   private projectiles!: Phaser.Physics.Arcade.Group;
   private telegraphLayer!: Phaser.GameObjects.Graphics;
@@ -97,6 +106,8 @@ export class CombatScene extends Phaser.Scene {
   private hp = 20;
   private maxHp = 20;
   private elapsedMs = 0;
+  private playerSurvivalMs = 0;
+  private playerDodgedAtElim = 0;
   private invulnerableUntil = 0;
   private attacksDodged = 0;
   private nextAttackAt = 550;
@@ -106,6 +117,7 @@ export class CombatScene extends Phaser.Scene {
   private ended = false;
   private lastTelemetryAt = 0;
   private lastPosBroadcastAt = 0;
+  private lastStateSyncAt = 0;
   private customAddedKeys: Phaser.Input.Keyboard.Key[] = [];
 
   private keyMap: Record<string, Phaser.Input.Keyboard.Key> = {};
@@ -141,10 +153,13 @@ export class CombatScene extends Phaser.Scene {
     this.maxHp = config.maxHp;
     this.eliminated = false;
     this.elapsedMs = 0;
+    this.playerSurvivalMs = 0;
+    this.playerDodgedAtElim = 0;
     this.attacksDodged = 0;
     this.ended = false;
     this.nextAttackAt = 580;
     this.attackWaveIndex = 0;
+    this.lastStateSyncAt = 0;
     this.remoteHearts.clear();
 
     const localParticipant = config.participants?.find((p) => p.user_id === config.localUserId);
@@ -153,6 +168,13 @@ export class CombatScene extends Phaser.Scene {
       this.hp = localParticipant.hp;
       this.maxHp = localParticipant.max_hp;
       this.eliminated = !localParticipant.alive;
+      if (localParticipant.survival_ms && !localParticipant.alive) {
+        this.playerSurvivalMs = localParticipant.survival_ms;
+      }
+      if (localParticipant.attacks_dodged) {
+        this.attacksDodged = localParticipant.attacks_dodged;
+        this.playerDodgedAtElim = localParticipant.attacks_dodged;
+      }
     }
 
     // Reconnection catch-up to synchronized session elapsed time & deterministic RNG phase
@@ -232,28 +254,35 @@ export class CombatScene extends Phaser.Scene {
     const spawnCount = Math.max(1, config.participants?.length ?? 1);
     const spawnOffsetX =
       this.isCoop && spawnCount > 1 ? (localSlot - (spawnCount - 1) / 2) * 44 : 0;
-    const localTexture =
-      !this.isCoop || localSlot === 0
-        ? 'pixel-heart'
-        : `pixel-heart-guest-${((localSlot - 1) % 3) + 1}`;
+    const localTexture = resolveHeartTextureKey(localSlot, localParticipant?.heart_color);
 
-    // Spawn remote teammates' pixel hearts (distinct sprites from leader's crimson heart)
+    // Spawn remote teammates' pixel hearts: unified crimson red (#c82832),
+    // distinguished by avatar emblem + username + leader crown
     if (this.isCoop && config.participants) {
       for (const p of config.participants) {
         if (p.user_id === config.localUserId) continue;
         const rOffsetX = (p.slot_index - (spawnCount - 1) / 2) * 44;
         const rx = this.arenaX + this.arenaW / 2 + rOffsetX;
         const ry = this.arenaY + this.arenaH / 2;
-        const tex =
-          p.is_leader || p.slot_index === 0
-            ? 'pixel-heart'
-            : `pixel-heart-guest-${((p.slot_index - 1) % 3) + 1}`;
+        const tex = resolveHeartTextureKey(p.slot_index, p.heart_color);
 
         const rSprite = this.add
           .image(rx, ry, tex)
           .setScale(0.72)
           .setDepth(18)
           .setAlpha(p.alive ? 0.92 : 0.22);
+
+        const avatarKey = ensureParticipantAvatarTexture(
+          this,
+          p.user_id,
+          p.username,
+          p.avatar_url
+        );
+        const rAvatar = this.add
+          .image(rx, ry - 30, avatarKey)
+          .setScale(0.95)
+          .setDepth(19)
+          .setAlpha(p.alive ? 0.96 : 0.35);
 
         const rLabel = this.add
           .text(rx, ry - 18, p.username, {
@@ -266,9 +295,20 @@ export class CombatScene extends Phaser.Scene {
           .setOrigin(0.5)
           .setDepth(19);
 
+        let rCrown: Phaser.GameObjects.Image | undefined;
+        if (p.is_leader) {
+          rCrown = this.add
+            .image(rx, ry - 41, 'pixel-crown')
+            .setScale(0.9)
+            .setDepth(20)
+            .setAlpha(p.alive ? 1 : 0.45);
+        }
+
         this.remoteHearts.set(p.user_id, {
           sprite: rSprite,
           label: rLabel,
+          avatar: rAvatar,
+          crown: rCrown,
           targetX: rx,
           targetY: ry,
           hp: p.hp,
@@ -290,16 +330,36 @@ export class CombatScene extends Phaser.Scene {
       .setAlpha(this.eliminated ? 0.25 : 1);
 
     if (this.isCoop && localParticipant) {
+      const localAvatarKey = ensureParticipantAvatarTexture(
+        this,
+        localParticipant.user_id,
+        localParticipant.username,
+        localParticipant.avatar_url
+      );
+      this.localAvatar = this.add
+        .image(this.player.x, this.player.y - 30, localAvatarKey)
+        .setScale(0.95)
+        .setDepth(21)
+        .setAlpha(this.eliminated ? 0.35 : 1);
+
       this.localLabel = this.add
         .text(this.player.x, this.player.y - 18, `${localParticipant.username}`, {
           fontFamily: '"IBM Plex Mono", monospace',
           fontSize: '9px',
-          color: '#f4f4f2',
+          color: this.eliminated ? '#64646d' : '#f4f4f2',
           stroke: '#050506',
           strokeThickness: 3,
         })
         .setOrigin(0.5)
         .setDepth(21);
+
+      if (localParticipant.is_leader) {
+        this.localCrown = this.add
+          .image(this.player.x, this.player.y - 41, 'pixel-crown')
+          .setScale(0.9)
+          .setDepth(22)
+          .setAlpha(this.eliminated ? 0.45 : 1);
+      }
     }
 
     const body = this.player.body as Phaser.Physics.Arcade.Body;
@@ -387,6 +447,8 @@ export class CombatScene extends Phaser.Scene {
     actor.alive = alive;
     actor.sprite.setAlpha(alive ? 0.92 : 0.22);
     actor.label.setColor(alive ? '#d4d4dc' : '#64646d');
+    actor.avatar.setAlpha(alive ? 0.96 : 0.35);
+    actor.crown?.setAlpha(alive ? 1 : 0.45);
   }
 
   public syncCoopParticipants(participants: GameSessionParticipant[]): void {
@@ -400,19 +462,37 @@ export class CombatScene extends Phaser.Scene {
         actor.alive = p.alive;
         actor.sprite.setAlpha(p.alive ? 0.92 : 0.22);
         actor.label.setColor(p.alive ? '#d4d4dc' : '#64646d');
+        actor.avatar.setAlpha(p.alive ? 0.96 : 0.35);
+        actor.crown?.setAlpha(p.alive ? 1 : 0.45);
       }
     }
   }
 
-  public forceTeamOutcome(won: boolean, rewardOverride?: number, allSurvived?: boolean, bonusPoints?: number): void {
+  public forceTeamOutcome(
+    won: boolean,
+    rewardOverride?: number,
+    allSurvived?: boolean,
+    bonusPoints?: number,
+    extras?: {
+      survivalMs?: number;
+      newlyUnlockedLevel?: number | null;
+      coopParticipants?: GameSessionParticipant[];
+    }
+  ): void {
     if (this.ended) return;
-    if (!this.sceneCreated) {
-      this.ended = true;
-      const res = this.buildResult(won);
+    const applyExtras = (res: BattleResult): BattleResult => {
       if (rewardOverride !== undefined) res.rewardPoints = rewardOverride;
       if (allSurvived !== undefined) res.allSurvived = allSurvived;
       if (bonusPoints !== undefined) res.bonusPoints = bonusPoints;
-      this.hooks.onBattleComplete(res);
+      if (extras?.survivalMs !== undefined) res.survivalMs = extras.survivalMs;
+      if (extras?.newlyUnlockedLevel !== undefined) res.newlyUnlockedLevel = extras.newlyUnlockedLevel;
+      if (extras?.coopParticipants) res.coopParticipants = extras.coopParticipants;
+      return res;
+    };
+
+    if (!this.sceneCreated) {
+      this.ended = true;
+      this.hooks.onBattleComplete(applyExtras(this.buildResult(won)));
       return;
     }
     if (won) {
@@ -420,14 +500,22 @@ export class CombatScene extends Phaser.Scene {
       this.clearAllCombatTimersAndBullets();
       soundEngine.playVictory();
       this.time.delayedCall(450, () => {
-        const res = this.buildResult(true);
-        if (rewardOverride !== undefined) res.rewardPoints = rewardOverride;
-        if (allSurvived !== undefined) res.allSurvived = allSurvived;
-        if (bonusPoints !== undefined) res.bonusPoints = bonusPoints;
-        this.hooks.onBattleComplete(res);
+        this.hooks.onBattleComplete(applyExtras(this.buildResult(true)));
       });
     } else {
-      this.triggerDefeat();
+      this.ended = true;
+      this.clearAllCombatTimersAndBullets();
+      soundEngine.playDefeat();
+      const body = this.player.body as Phaser.Physics.Arcade.Body;
+      body.setVelocity(0, 0);
+      this.player.setAlpha(0.35);
+      this.drawArenaBorder(0xc82832);
+      this.currentAttackLabel = 'NÚCLEO QUEBRADO';
+      this.bossStateText = 'El equipo ha sido derrotado.';
+      this.emitTelemetry(true);
+      this.time.delayedCall(500, () => {
+        this.hooks.onBattleComplete(applyExtras(this.buildResult(false)));
+      });
     }
   }
 
@@ -449,6 +537,12 @@ export class CombatScene extends Phaser.Scene {
 
     const dt = Math.min(delta, 50);
     this.elapsedMs += dt;
+    if (!this.eliminated) {
+      this.playerSurvivalMs = Math.min(
+        this.hooks.config.difficulty.durationMs,
+        Math.round(this.elapsedMs)
+      );
+    }
 
     this.updatePlayerMovement();
     this.updateRemoteHearts();
@@ -457,10 +551,21 @@ export class CombatScene extends Phaser.Scene {
     if (this.localLabel) {
       this.localLabel.setPosition(this.player.x, this.player.y - 18);
     }
+    if (this.localAvatar) {
+      this.localAvatar.setPosition(this.player.x, this.player.y - 30);
+    }
+    if (this.localCrown) {
+      this.localCrown.setPosition(this.player.x, this.player.y - 41);
+    }
 
     if (this.isCoop && this.elapsedMs - this.lastPosBroadcastAt >= 45) {
       this.lastPosBroadcastAt = this.elapsedMs;
       this.hooks.onCoopHeartMove?.(this.player.x, this.player.y, this.hp, !this.eliminated);
+    }
+
+    if (this.isCoop && !this.eliminated && this.elapsedMs - this.lastStateSyncAt >= 2600) {
+      this.lastStateSyncAt = this.elapsedMs;
+      this.hooks.onCoopStateChange?.(this.hp, true, this.playerSurvivalMs, this.attacksDodged);
     }
 
     if (this.elapsedMs >= this.hooks.config.difficulty.durationMs) {
@@ -490,6 +595,8 @@ export class CombatScene extends Phaser.Scene {
       actor.sprite.x = Phaser.Math.Linear(actor.sprite.x, actor.targetX, 0.36);
       actor.sprite.y = Phaser.Math.Linear(actor.sprite.y, actor.targetY, 0.36);
       actor.label.setPosition(actor.sprite.x, actor.sprite.y - 18);
+      actor.avatar.setPosition(actor.sprite.x, actor.sprite.y - 30);
+      actor.crown?.setPosition(actor.sprite.x, actor.sprite.y - 41);
     }
   }
 
@@ -1232,7 +1339,18 @@ export class CombatScene extends Phaser.Scene {
       this.cameras.main.shake(130, 0.007);
     }
 
+    if (!this.eliminated) {
+      this.playerSurvivalMs = Math.min(
+        this.hooks.config.difficulty.durationMs,
+        Math.round(this.elapsedMs)
+      );
+    }
+
     const alive = this.hp > 0;
+    if (!alive && !this.eliminated) {
+      this.playerDodgedAtElim = this.attacksDodged;
+    }
+
     this.bossStateText = alive
       ? 'Impacto registrado en el núcleo.'
       : this.isCoop
@@ -1241,7 +1359,12 @@ export class CombatScene extends Phaser.Scene {
 
     if (this.isCoop) {
       this.hooks.onCoopHeartMove?.(this.player.x, this.player.y, this.hp, alive);
-      this.hooks.onCoopStateChange?.(this.hp, alive, this.elapsedMs);
+      this.hooks.onCoopStateChange?.(
+        this.hp,
+        alive,
+        this.playerSurvivalMs,
+        alive ? this.attacksDodged : this.playerDodgedAtElim
+      );
     }
 
     this.emitTelemetry(true);
@@ -1255,6 +1378,8 @@ export class CombatScene extends Phaser.Scene {
           body.setVelocity(0, 0);
           this.player.setAlpha(0.25);
           if (this.localLabel) this.localLabel.setColor('#64646d');
+          this.localAvatar?.setAlpha(0.35);
+          this.localCrown?.setAlpha(0.45);
           return;
         }
       }
@@ -1343,17 +1468,28 @@ export class CombatScene extends Phaser.Scene {
   private buildResult(won: boolean): BattleResult {
     const { config } = this.hooks;
     const diff = config.difficulty.level;
-    const survivalMs = Math.min(config.difficulty.durationMs, Math.round(this.elapsedMs));
-    const rewardPoints = won
-      ? Math.min(
-          50000,
-          100 +
-            Math.floor(diff * 4.5 + Math.sqrt(diff) * 35) +
-            this.attacksDodged * 8 +
-            this.hp * 3 +
-            Math.min(config.streakAtStart + 1, 15) * 40
-        )
-      : 15 + this.attacksDodged * 3 + Math.floor(survivalMs / 1000);
+    const durationMs = config.difficulty.durationMs;
+    const survivalMs =
+      this.isCoop && this.eliminated
+        ? this.playerSurvivalMs
+        : won
+        ? durationMs
+        : Math.min(durationMs, Math.round(this.elapsedMs));
+    const effectiveDodged =
+      this.isCoop && this.eliminated ? this.playerDodgedAtElim : this.attacksDodged;
+    const aliveAtEnd = won && !this.eliminated && this.hp > 0;
+
+    const preview = computeIndividualRewardPreview({
+      difficultyLevel: diff,
+      durationMs,
+      survivalMs,
+      alive: aliveAtEnd,
+      teamWon: won,
+      allSurvived: false,
+      hpRemaining: aliveAtEnd ? this.hp : 0,
+      attacksDodged: effectiveDodged,
+      streak: config.streakAtStart,
+    });
 
     return {
       won,
@@ -1364,10 +1500,12 @@ export class CombatScene extends Phaser.Scene {
       difficultyLevel: diff,
       rankTitle: config.difficulty.rankTitle,
       survivalMs,
-      hpRemaining: this.hp,
+      hpRemaining: aliveAtEnd ? this.hp : 0,
       maxHp: this.maxHp,
-      attacksDodged: this.attacksDodged,
-      rewardPoints,
+      attacksDodged: effectiveDodged,
+      rewardPoints: preview.rewardPoints,
+      phaseReached: preview.phaseReached,
+      phaseProgress: preview.phaseProgress,
     };
   }
 

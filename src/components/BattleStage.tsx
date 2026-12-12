@@ -23,7 +23,7 @@ interface BattleStageProps {
   coopParticipants?: GameSessionParticipant[];
   onRegisterScene?: (scene: CombatScene | null) => void;
   onCoopHeartMove?: (x: number, y: number, hp: number, alive: boolean) => void;
-  onCoopStateChange?: (hp: number, alive: boolean, survivalMs: number) => void;
+  onCoopStateChange?: (hp: number, alive: boolean, survivalMs: number, attacksDodged: number) => void;
   onFractureReady: () => void;
   onBattleComplete: (result: BattleResult) => void;
   onRetry: () => void;
@@ -567,9 +567,7 @@ export const BattleStage: React.FC<BattleStageProps> = ({
                       <div className="flex items-center gap-1.5">
                         <div className="flex-1 h-1.5 bg-[#150c0e] border border-[#321a1e]">
                           <div
-                            className={`h-full transition-all duration-150 ${
-                              member.is_leader ? 'bg-[#c82832]' : 'bg-[#d4d4dc]'
-                            }`}
+                            className="h-full transition-all duration-150 bg-[#c82832]"
                             style={{ width: `${memberPct}%` }}
                           />
                         </div>
@@ -629,14 +627,23 @@ export const BattleStage: React.FC<BattleStageProps> = ({
                   </div>
 
                   <h2
-                    className={`font-pixel text-lg sm:text-2xl mb-3.5 ${
+                    className={`font-pixel text-lg sm:text-2xl mb-2.5 ${
                       outcome.won ? 'text-[#f4f4f2]' : 'text-[#c82832]'
                     }`}
                   >
                     {outcome.won ? 'VICTORIA' : 'DERROTA'}
                   </h2>
 
-                  <div className="w-full max-w-[340px] border border-[#32323a] bg-[#0d0d10] p-3 text-left space-y-1.5 text-xs font-mono-rpg mb-4">
+                  {outcome.won && outcome.newlyUnlockedLevel && (
+                    <div
+                      data-testid="level-unlocked-banner"
+                      className="mb-3 px-3 py-1.5 border border-[#c82832] bg-[#160a0c] text-[#f4f4f2] font-pixel text-[10px] sm:text-xs animate-level-unlock shadow-[0_0_18px_rgba(200,40,50,0.28)]"
+                    >
+                      ★ LEVEL {outcome.newlyUnlockedLevel} UNLOCKED ★
+                    </div>
+                  )}
+
+                  <div className="w-full max-w-[360px] border border-[#32323a] bg-[#0d0d10] p-3 text-left space-y-1.5 text-xs font-mono-rpg mb-4">
                     <div className="flex justify-between">
                       <span className="text-[#8e8e96]">Resultado:</span>
                       <span className="text-[#f4f4f2] font-semibold">{outcome.formattedResult}</span>
@@ -646,7 +653,7 @@ export const BattleStage: React.FC<BattleStageProps> = ({
                       <span className="text-[#f4f4f2]">{outcome.rankTitle}</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[#8e8e96]">Supervivencia:</span>
+                      <span className="text-[#8e8e96]">Supervivencia individual:</span>
                       <span className="text-[#f4f4f2] tabular-nums">
                         {(outcome.survivalMs / 1000).toFixed(1)}s
                       </span>
@@ -665,28 +672,51 @@ export const BattleStage: React.FC<BattleStageProps> = ({
                             {outcome.allSurvived ? 'TODOS VIVOS' : 'CON BAJAS'}
                           </span>
                         </div>
-                        {outcome.coopParticipants.map((p) => (
-                          <div key={p.user_id} className="flex justify-between text-[11px]">
-                            <span className="text-[#c6c6ce] truncate max-w-[180px]">
-                              {p.is_leader ? '★ ' : ''}
-                              {p.username}
-                            </span>
-                            <span className={p.alive ? 'text-[#f4f4f2]' : 'text-[#8e8e96]'}>
-                              {p.alive ? `VIVO (${p.hp} HP)` : 'CAÍDO'}
-                            </span>
-                          </div>
-                        ))}
+                        {outcome.coopParticipants.map((p) => {
+                          const isMe = p.user_id === localUserId;
+                          const pts = p.reward_points ?? 0;
+                          const detail = p.alive
+                            ? `VIVO (${p.hp} HP)`
+                            : `CAÍDO · ${p.survival_pct ?? 0}%${
+                                p.phase_reached ? ` F${p.phase_reached}` : ''
+                              }`;
+                          return (
+                            <div
+                              key={p.user_id}
+                              data-testid="outcome-participant-row"
+                              className={`flex items-center justify-between gap-2 text-[11px] px-1.5 py-0.5 ${
+                                isMe ? 'bg-[#17171c] border border-[#3a3a44]' : ''
+                              }`}
+                            >
+                              <span className="text-[#f4f4f2] truncate max-w-[140px]">
+                                {p.is_leader ? '★ ' : ''}
+                                {p.username}
+                                {isMe ? ' (TÚ)' : ''}
+                              </span>
+                              <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                                <span className={p.alive ? 'text-[#c8c8d0]' : 'text-[#7c7c86]'}>
+                                  {detail}
+                                </span>
+                                <span className="font-semibold text-[#ffffff]">+{pts} PTS</span>
+                              </div>
+                            </div>
+                          );
+                        })}
                         {(outcome.bonusPoints ?? 0) > 0 && (
-                          <div className="flex justify-between text-[11px] text-[#f4f4f2]">
-                            <span>Bonus equipo completo:</span>
+                          <div className="flex justify-between text-[11px] text-[#f4f4f2] pt-0.5">
+                            <span>Bonus supervivencia total:</span>
                             <span>+{outcome.bonusPoints} PTS</span>
                           </div>
                         )}
                       </div>
                     )}
                     <div className="pt-1.5 border-t border-[#222228] flex justify-between font-semibold">
-                      <span className="text-[#9a9aa2]">Recompensa:</span>
-                      <span className="text-[#ffffff] tabular-nums">+{outcome.rewardPoints} PTS</span>
+                      <span className="text-[#9a9aa2]">
+                        {isCoop ? 'Tu recompensa individual:' : 'Recompensa:'}
+                      </span>
+                      <span data-testid="outcome-reward-points" className="text-[#ffffff] tabular-nums">
+                        +{outcome.rewardPoints} PTS
+                      </span>
                     </div>
                   </div>
 

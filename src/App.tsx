@@ -12,6 +12,7 @@ import {
   recordBattleOnServer,
   saveLocalSettings,
   setPresenceStatus,
+  startSoloBattle,
 } from './services/profileService';
 import { fetchFriendships } from './services/friendsService';
 import { fetchActiveNotifications } from './services/notificationService';
@@ -56,6 +57,7 @@ import type {
   GameNotification,
   GameSessionRecord,
   GameSettings,
+  LevelLockedNotice,
   LobbySnapshot,
   PublicPlayerProfile,
   SharedCalcState,
@@ -63,10 +65,10 @@ import type {
 } from './types/game';
 
 const TACTICAL_TIPS = [
-  'Resultados mayores, rachas y victorias escalan la dificultad progresivamente hasta Nivel 1000.',
+  'Supera tu nivel máximo desbloqueado en combate para abrir el siguiente nivel hasta 1000.',
   'Cada operador (+, -, ×, ÷) altera el estilo de ataque de LA MANO DEL RESULTADO.',
-  'Mantener una racha de victorias incrementa ligeramente la tensión y la recompensa.',
-  'Las operaciones como 125 × 24 o 900 ÷ 3 ponen a prueba distintos reflejos.',
+  'Los puntos son individuales según cuánto sobrevivas; ganar en equipo otorga bonificación si todos viven.',
+  'Las operaciones más bajas siguen disponibles en todo momento para repetir niveles ya desbloqueados.',
 ];
 
 export const App: React.FC = () => {
@@ -111,6 +113,7 @@ export const App: React.FC = () => {
     lastKey: null,
   });
   const [sharedCalcError, setSharedCalcError] = useState<string | null>(null);
+  const [lockedNotice, setLockedNotice] = useState<LevelLockedNotice | null>(null);
   const [sharedActiveKey, setSharedActiveKey] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const lobbyChannelRef = useRef<RealtimeChannel | null>(null);
@@ -281,6 +284,7 @@ export const App: React.FC = () => {
         lastKey: null,
       });
       setSharedCalcError(null);
+      setLockedNotice(null);
       return;
     }
 
@@ -330,17 +334,26 @@ export const App: React.FC = () => {
 
   const applyFinalCoopSessionState = useCallback((sess: GameSessionRecord) => {
     setActiveCoopSession(sess);
+    const localUid = profileRef.current?.id;
+    const localP = sess.participants.find((p) => p.user_id === localUid);
+    const localReward = localP?.reward_points ?? sess.reward_points;
+    const localSurv = localP?.survival_ms ?? sess.duration_ms;
+    const newlyUnlocked = sess.status === 'won' ? (localP?.level_unlocked ?? null) : null;
+
     if (phaseRef.current === 'combat' || phaseRef.current === 'fracturing') {
       if (battleSceneRef.current) {
         battleSceneRef.current.forceTeamOutcome(
           sess.status === 'won',
-          sess.reward_points,
+          localReward,
           sess.all_survived,
-          sess.bonus_points
+          sess.bonus_points,
+          {
+            survivalMs: localSurv,
+            newlyUnlockedLevel: newlyUnlocked,
+            coopParticipants: sess.participants,
+          }
         );
       } else {
-        const localUid = profileRef.current?.id;
-        const localP = sess.participants.find((p) => p.user_id === localUid);
         const diff = buildDifficultyProfile(
           sess.result_value,
           sess.operator,
@@ -354,13 +367,16 @@ export const App: React.FC = () => {
           operator: sess.operator,
           difficultyLevel: sess.difficulty_level,
           rankTitle: diff.rankTitle,
-          survivalMs: sess.duration_ms,
+          survivalMs: localSurv,
           hpRemaining: localP?.hp ?? 0,
           maxHp: localP?.max_hp ?? 20,
-          attacksDodged: 0,
-          rewardPoints: sess.reward_points,
+          attacksDodged: localP?.attacks_dodged ?? 0,
+          rewardPoints: localReward,
           allSurvived: sess.all_survived,
           bonusPoints: sess.bonus_points,
+          newlyUnlockedLevel: newlyUnlocked,
+          unlockedLevelBefore: localP?.unlocked_level_before,
+          unlockedLevelAfter: localP?.unlocked_level_after,
           coopParticipants: sess.participants,
         });
         setPhase('outcome');
@@ -371,9 +387,14 @@ export const App: React.FC = () => {
           ? {
               ...prev,
               won: sess.status === 'won',
-              rewardPoints: sess.reward_points,
+              survivalMs: localSurv,
+              hpRemaining: localP?.hp ?? prev.hpRemaining,
+              rewardPoints: localReward,
               allSurvived: sess.all_survived,
               bonusPoints: sess.bonus_points,
+              newlyUnlockedLevel: newlyUnlocked ?? prev.newlyUnlockedLevel,
+              unlockedLevelBefore: localP?.unlocked_level_before ?? prev.unlockedLevelBefore,
+              unlockedLevelAfter: localP?.unlocked_level_after ?? prev.unlockedLevelAfter,
               coopParticipants: sess.participants,
             }
           : prev
@@ -912,6 +933,34 @@ export const App: React.FC = () => {
             profile.wins
           );
 
+          // Pre-check team's minimum unlocked level client-side before requesting battle start
+          let roomMinUnlocked = Math.max(1, Math.min(1000, profile.max_level_reached || profile.level || 1));
+          let limitingUsername: string | null = null;
+          if (lobby.members.length > 0) {
+            roomMinUnlocked = 1000;
+            for (const m of lobby.members) {
+              const mUnlocked = Math.max(
+                1,
+                Math.min(1000, m.player.max_level_reached || m.player.level || 1)
+              );
+              if (mUnlocked < roomMinUnlocked) {
+                roomMinUnlocked = mUnlocked;
+                limitingUsername = m.player.username;
+              }
+            }
+          }
+
+          if (diffProfile.level > roomMinUnlocked) {
+            soundEngine.playErrorBeep();
+            setLockedNotice({
+              attemptedLevel: diffProfile.level,
+              maxUnlockedLevel: roomMinUnlocked,
+              blockingUsername: limitingUsername === profile.username ? null : limitingUsername,
+            });
+            calcQueueRef.current = [];
+            break;
+          }
+
           const startRes = await startCoopBattle({
             lobbyId: lobby.room.id,
             expression: evalRes.normalizedExpression,
@@ -925,13 +974,25 @@ export const App: React.FC = () => {
 
           if (!startRes.ok || !startRes.session) {
             soundEngine.playErrorBeep();
-            const errMsg = startRes.message ?? 'No se pudo iniciar la batalla cooperativa.';
-            setSharedCalcError(errMsg);
-            showNotice(errMsg);
+            if (startRes.code === 'LEVEL_LOCKED' || startRes.code === 'TEAM_LEVEL_LOCKED') {
+              setLockedNotice({
+                attemptedLevel: startRes.attempted_level ?? diffProfile.level,
+                maxUnlockedLevel: startRes.unlocked_level ?? roomMinUnlocked,
+                blockingUsername:
+                  startRes.blocking_username === profile.username
+                    ? null
+                    : startRes.blocking_username ?? null,
+              });
+            } else {
+              const errMsg = startRes.message ?? 'No se pudo iniciar la batalla cooperativa.';
+              setSharedCalcError(errMsg);
+              showNotice(errMsg);
+            }
             calcQueueRef.current = [];
             void refreshLobby();
             break;
           }
+          setLockedNotice(null);
 
           const nextState: SharedCalcState = {
             seq: current.seq + 1,
@@ -1002,6 +1063,7 @@ export const App: React.FC = () => {
       if (!lobby || !profile) return;
 
       setSharedCalcError(null);
+      setLockedNotice(null);
       setSharedActiveKey(key);
       window.setTimeout(() => {
         setSharedActiveKey((cur) => (cur === key ? null : cur));
@@ -1024,12 +1086,59 @@ export const App: React.FC = () => {
     [lobby, profile, drainCalcQueue]
   );
 
-  const handleTriggerFracture = useCallback((config: BattleConfig, rawExpression: string) => {
-    setBattleConfig(config);
-    setRawExpr(rawExpression);
-    setOutcome(null);
-    setPhase('fracturing');
-  }, []);
+  const handleTriggerFracture = useCallback(
+    async (config: BattleConfig, rawExpression: string) => {
+      setLockedNotice(null);
+      let finalConfig = config;
+
+      if (session?.user) {
+        const res = await startSoloBattle(rawExpression, config.formattedResult);
+        if (!res.ok || !res.session) {
+          soundEngine.playErrorBeep();
+          if (res.code === 'LEVEL_LOCKED') {
+            setLockedNotice({
+              attemptedLevel: res.attempted_level ?? config.difficulty.level,
+              maxUnlockedLevel:
+                res.unlocked_level ??
+                Math.max(1, Math.min(1000, profileRef.current?.max_level_reached || 1)),
+            });
+            if (session.user.id) {
+              void fetchUserProfile(session.user.id).then((fresh) => {
+                if (fresh) setProfile(fresh);
+              });
+            }
+          } else {
+            showNotice(res.message ?? 'No se pudo iniciar el combate.');
+          }
+          return;
+        }
+
+        const authDiff = buildDifficultyProfileForLevel(
+          res.session.difficulty_level,
+          res.session.operator,
+          profileRef.current?.current_streak ?? config.streakAtStart
+        );
+        finalConfig = {
+          ...config,
+          expression: res.session.expression,
+          formattedResult: res.session.formatted_result,
+          resultValue: res.session.result_value,
+          operator: res.session.operator,
+          soloSessionId: res.session.id,
+          difficulty: {
+            ...authDiff,
+            durationMs: res.session.duration_ms,
+          },
+        };
+      }
+
+      setBattleConfig(finalConfig);
+      setRawExpr(rawExpression);
+      setOutcome(null);
+      setPhase('fracturing');
+    },
+    [session?.user, showNotice]
+  );
 
   const handleFractureReady = useCallback(() => {
     const coopSess = activeCoopSessionRef.current;
@@ -1064,7 +1173,7 @@ export const App: React.FC = () => {
   );
 
   const handleCoopStateChange = useCallback(
-    async (hp: number, alive: boolean, survivalMs: number) => {
+    async (hp: number, alive: boolean, survivalMs: number, attacksDodged = 0) => {
       const sess = activeCoopSessionRef.current;
       const uid = profileRef.current?.id;
       if (!sess || !uid) return;
@@ -1074,15 +1183,16 @@ export const App: React.FC = () => {
         return {
           ...prev,
           participants: prev.participants.map((p) =>
-            p.user_id === uid ? { ...p, hp, alive } : p
+            p.user_id === uid ? { ...p, hp, alive, survival_ms: survivalMs, attacks_dodged: attacksDodged } : p
           ),
         };
       });
 
-      const res = await reportCoopPlayerState(sess.id, hp, alive, survivalMs);
+      const res = await reportCoopPlayerState(sess.id, hp, alive, survivalMs, attacksDodged);
       if (res.ok && res.session) {
         setActiveCoopSession(res.session);
         if (res.team_lost || res.session.status === 'lost') {
+          coopOutcomeSentRef.current.add(res.session.id);
           void lobbyChannelRef.current?.send({
             type: 'broadcast',
             event: 'session_outcome',
@@ -1102,6 +1212,8 @@ export const App: React.FC = () => {
 
       if (battleConfig?.coopSessionId) {
         const coopId = battleConfig.coopSessionId;
+        const localUid = session?.user?.id ?? profileRef.current?.id;
+
         if (!coopOutcomeSentRef.current.has(coopId)) {
           coopOutcomeSentRef.current.add(coopId);
 
@@ -1121,26 +1233,37 @@ export const App: React.FC = () => {
             }
 
             if (syncRes.ok && syncRes.session) {
-              setActiveCoopSession(syncRes.session);
+              const s = syncRes.session;
+              const localP = s.participants.find((p) => p.user_id === localUid);
+              setActiveCoopSession(s);
               if (syncRes.profile) {
                 setProfile(syncRes.profile);
+              } else if (localUid) {
+                void fetchUserProfile(localUid).then((fresh) => {
+                  if (fresh) setProfile(fresh);
+                });
               }
               setOutcome((prev) =>
                 prev
                   ? {
                       ...prev,
-                      won: syncRes.session!.status === 'won',
-                      rewardPoints: syncRes.session!.reward_points,
-                      allSurvived: syncRes.session!.all_survived,
-                      bonusPoints: syncRes.session!.bonus_points,
-                      coopParticipants: syncRes.session!.participants,
+                      won: s.status === 'won',
+                      survivalMs: localP?.survival_ms ?? prev.survivalMs,
+                      hpRemaining: localP?.hp ?? prev.hpRemaining,
+                      rewardPoints: localP?.reward_points ?? s.reward_points,
+                      allSurvived: s.all_survived,
+                      bonusPoints: s.bonus_points,
+                      newlyUnlockedLevel: s.status === 'won' ? (localP?.level_unlocked ?? null) : null,
+                      unlockedLevelBefore: localP?.unlocked_level_before,
+                      unlockedLevelAfter: localP?.unlocked_level_after,
+                      coopParticipants: s.participants,
                     }
                   : prev
               );
               void lobbyChannelRef.current?.send({
                 type: 'broadcast',
                 event: 'session_outcome',
-                payload: { session: syncRes.session },
+                payload: { session: s },
               });
             }
           } else {
@@ -1148,37 +1271,67 @@ export const App: React.FC = () => {
               coopId,
               0,
               false,
-              result.survivalMs
+              result.survivalMs,
+              result.attacksDodged
             );
             if (reportRes.ok && reportRes.session) {
-              setActiveCoopSession(reportRes.session);
+              const s = reportRes.session;
+              const localP = s.participants.find((p) => p.user_id === localUid);
+              setActiveCoopSession(s);
               setOutcome((prev) =>
                 prev
                   ? {
                       ...prev,
-                      rewardPoints: reportRes.session!.reward_points,
+                      won: s.status === 'won',
+                      survivalMs: localP?.survival_ms ?? prev.survivalMs,
+                      hpRemaining: localP?.hp ?? 0,
+                      rewardPoints: localP?.reward_points ?? s.reward_points,
                       allSurvived: false,
                       bonusPoints: 0,
-                      coopParticipants: reportRes.session!.participants,
+                      newlyUnlockedLevel: null,
+                      coopParticipants: s.participants,
                     }
                   : prev
               );
             }
-            if (session?.user?.id) {
+            if (localUid) {
               window.setTimeout(() => {
-                void fetchUserProfile(session.user.id).then((fresh) => {
+                void fetchUserProfile(localUid).then((fresh) => {
                   if (fresh) setProfile(fresh);
                 });
               }, 250);
             }
           }
           void refreshLobby();
+        } else {
+          const finalSess = activeCoopSessionRef.current;
+          if (finalSess && finalSess.id === coopId && (finalSess.status === 'won' || finalSess.status === 'lost')) {
+            const localP = finalSess.participants.find((p) => p.user_id === localUid);
+            setOutcome((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    won: finalSess.status === 'won',
+                    survivalMs: localP?.survival_ms ?? prev.survivalMs,
+                    hpRemaining: localP?.hp ?? prev.hpRemaining,
+                    rewardPoints: localP?.reward_points ?? finalSess.reward_points,
+                    allSurvived: finalSess.all_survived,
+                    bonusPoints: finalSess.bonus_points,
+                    newlyUnlockedLevel: finalSess.status === 'won' ? (localP?.level_unlocked ?? null) : null,
+                    unlockedLevelBefore: localP?.unlocked_level_before,
+                    unlockedLevelAfter: localP?.unlocked_level_after,
+                    coopParticipants: finalSess.participants,
+                  }
+                : prev
+            );
+          }
         }
         return;
       }
 
       if (session?.user) {
         const synced = await recordBattleOnServer({
+          sessionId: battleConfig?.soloSessionId,
           expression: result.expression,
           resultValue: result.resultValue,
           operator: result.operator,
@@ -1192,27 +1345,54 @@ export const App: React.FC = () => {
         if (synced?.profile) {
           setProfile(synced.profile);
         }
-        if (synced?.battle) {
+        if (synced?.ok !== false) {
           setOutcome((prev) =>
-            prev ? { ...prev, rewardPoints: synced.battle!.reward_points } : prev
+            prev
+              ? {
+                  ...prev,
+                  rewardPoints: synced?.battle?.reward_points ?? prev.rewardPoints,
+                  unlockedLevelBefore: synced?.unlocked_level_before ?? prev.unlockedLevelBefore,
+                  unlockedLevelAfter: synced?.unlocked_level_after ?? prev.unlockedLevelAfter,
+                  newlyUnlockedLevel: result.won ? (synced?.level_unlocked ?? null) : null,
+                  phaseReached: synced?.phase_reached ?? prev.phaseReached,
+                  phaseProgress: synced?.phase_progress ?? prev.phaseProgress,
+                }
+              : prev
           );
         }
       }
     },
-    [session, battleConfig?.coopSessionId, refreshLobby]
+    [session, battleConfig?.coopSessionId, battleConfig?.soloSessionId, refreshLobby]
   );
 
-  const handleRetryBattle = useCallback(() => {
+  const handleRetryBattle = useCallback(async () => {
     if (!battleConfig || battleConfig.coopSessionId) return;
     setOutcome(null);
+
+    let nextSoloSessionId: string | undefined = battleConfig.soloSessionId;
+    if (session?.user) {
+      const retryStart = await startSoloBattle(
+        rawExpr || battleConfig.expression,
+        battleConfig.formattedResult
+      );
+      if (!retryStart.ok || !retryStart.session) {
+        soundEngine.playErrorBeep();
+        showNotice(retryStart.message ?? 'No se pudo reiniciar el combate.');
+        setPhase('calculator');
+        return;
+      }
+      nextSoloSessionId = retryStart.session.id;
+    }
+
     const updatedConfig: BattleConfig = {
       ...battleConfig,
+      soloSessionId: nextSoloSessionId,
       streakAtStart: profile?.current_streak ?? 0,
     };
     setBattleConfig(updatedConfig);
     soundEngine.setMusic('combat', updatedConfig.difficulty.level);
     setPhase('combat');
-  }, [battleConfig, profile?.current_streak]);
+  }, [battleConfig, profile?.current_streak, rawExpr, session?.user, showNotice]);
 
   const handleReturnToCalculator = useCallback(() => {
     setPhase('reforming');
@@ -1370,11 +1550,35 @@ export const App: React.FC = () => {
                     const activeEditorId = lockValid ? sharedCalc.editorId : null;
                     const activeEditorName = lockValid ? sharedCalc.editorUsername : null;
                     const isLeader = lobby ? lobby.room.leader_id === profile.id : true;
+                    const maxUnlocked = Math.max(
+                      1,
+                      Math.min(1000, profile.max_level_reached || profile.level || 1)
+                    );
+                    let teamMaxUnlocked = maxUnlocked;
+                    let teamLimitingUsername: string | null = null;
+                    if (lobby?.members.length) {
+                      teamMaxUnlocked = 1000;
+                      for (const m of lobby.members) {
+                        const mLevel = Math.max(
+                          1,
+                          Math.min(1000, m.player.max_level_reached || m.player.level || 1)
+                        );
+                        if (mLevel < teamMaxUnlocked) {
+                          teamMaxUnlocked = mLevel;
+                          teamLimitingUsername =
+                            m.player.username === profile.username ? null : m.player.username;
+                        }
+                      }
+                    }
 
                     return (
                       <CalculatorController
                         winStreak={profile.current_streak}
                         totalVictories={profile.wins}
+                        maxUnlockedLevel={maxUnlocked}
+                        teamMaxUnlockedLevel={lobby ? teamMaxUnlocked : undefined}
+                        teamLimitingUsername={lobby ? teamLimitingUsername : null}
+                        externalLockedNotice={lockedNotice}
                         disabled={false}
                         externalExpression={lobby ? sharedCalc.expression : undefined}
                         externalResult={lobby ? sharedCalc.resultPreview : undefined}
